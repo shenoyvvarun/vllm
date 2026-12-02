@@ -28,6 +28,27 @@ changes that size, but not the audio the API accepts.
 
 The Transformers modeling backend needs Transformers 5.23 or later for transcription.
 
+### Experimental Speech-Aware Whisper Timestamps
+
+On Model Runner V2, the Whisper timestamp processor can constrain segment
+timestamp tokens to valid pairs in recording order. The serving path also uses
+Silero to split long recordings at speech boundaries and to keep leading audio
+padding out of the reported start time.
+
+In the environment where vLLM and its audio dependencies are installed, run:
+
+```bash
+uv pip install silero-vad==6.2.0 onnxruntime==1.23.2
+vllm serve openai/whisper-large-v3-turbo \
+  --logits-processors \
+  vllm.entrypoints.speech_to_text.base.whisper_timestamps:WhisperTimestampLogitsProcessor
+```
+
+Send a transcription with `response_format=verbose_json` and greedy decoding
+(`temperature=0`). The example uses the standard vLLM upload and decode limits.
+For recordings longer than the default decode limit, set
+`VLLM_MAX_AUDIO_DECODE_DURATION_S` to an appropriate limit before starting the server.
+
 ### Uploading Audio Files
 
 The Transcriptions API supports uploading audio files in various formats including FLAC, MP3, MP4, MPEG, MPGA, M4A, OGG, WAV, and WEBM.

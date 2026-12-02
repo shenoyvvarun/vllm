@@ -55,6 +55,12 @@ from ..translation.protocol import (
     TranslationSegment,
     TranslationStreamResponse,
 )
+from .whisper_chunks import ChunkTiming, split_whisper_speech
+from .whisper_timestamps import (
+    WHISPER_TIMESTAMP_RULES_KEY,
+    WHISPER_TIMESTAMP_STEPS,
+    WhisperTimestampLogitsProcessor,
+)
 
 SpeechToTextResponse: TypeAlias = (
     TranscriptionResponse | TranslationResponse | TranscriptionResponseDiarized
@@ -163,10 +169,27 @@ class SpeechToTextBaseServing(GenerateBaseServing):
     def shutdown(self) -> None:
         self._preprocess_executor.shutdown(wait=False)
 
+    @cached_property
+    def _whisper_timestamp_processor_enabled(self) -> bool:
+        processor = WhisperTimestampLogitsProcessor
+        name = f"{processor.__module__}:{processor.__name__}"
+        configured = self.model_config.logits_processors or ()
+        return getattr(
+            self.model_config.hf_config, "model_type", None
+        ) == "whisper" and (name in configured or processor in configured)
+
+    def _use_whisper_timestamps(self, request: SpeechToTextRequest) -> bool:
+        return (
+            request.response_format == "verbose_json"
+            and not request.use_beam_search
+            and self._whisper_timestamp_processor_enabled
+        )
+
     def _decode_and_chunk_speech(
         self,
         audio_data: bytes,
-    ) -> tuple[list[np.ndarray], float]:
+        speech_aware: bool = False,
+    ) -> tuple[list[np.ndarray], float, list[ChunkTiming] | None]:
         # Decode audio bytes.  For container formats (MP4, M4A, WebM) that
         # soundfile cannot detect from a BytesIO stream, _load_audio_bytes
         # transparently falls back to ffmpeg via an in-memory fd.
@@ -199,19 +222,28 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         )
 
         if not do_split_audio:
-            chunks = [y]
-        else:
-            assert self.asr_config.max_audio_clip_s is not None
-            assert self.asr_config.min_energy_split_window_size is not None
-            chunks = split_audio(
-                audio_data=y,
-                sample_rate=int(sr),
-                max_clip_duration_s=self.asr_config.max_audio_clip_s,
-                overlap_duration_s=self.asr_config.overlap_chunk_second,
-                min_energy_window_size=self.asr_config.min_energy_split_window_size,
-            )
+            return [y], duration, None
 
-        return chunks, duration
+        max_clip_s = self.asr_config.max_audio_clip_s
+        assert max_clip_s is not None
+        if speech_aware:
+            speech_chunks = split_whisper_speech(y, int(sr), max_clip_s)
+            if speech_chunks:
+                return (
+                    [chunk for chunk, _ in speech_chunks],
+                    duration,
+                    [timing for _, timing in speech_chunks],
+                )
+
+        assert self.asr_config.min_energy_split_window_size is not None
+        chunks = split_audio(
+            audio_data=y,
+            sample_rate=int(sr),
+            max_clip_duration_s=max_clip_s,
+            overlap_duration_s=self.asr_config.overlap_chunk_second,
+            min_energy_window_size=self.asr_config.min_energy_split_window_size,
+        )
+        return chunks, duration, None
 
     async def _detect_language(
         self,
@@ -273,7 +305,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         audio_data: bytes,
         request_id: str,
         data_parallel_rank: int | None = None,
-    ) -> tuple[list[EngineInput], float, list[float]]:
+    ) -> tuple[list[EngineInput], float, list[ChunkTiming]]:
         # Validate request
         request.language = self.model_cls.validate_language(request.language)
         request.to_language = (
@@ -283,14 +315,17 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         )
 
         # Run cpu intensive preprocess step in a separate thread pool executor.
-        chunks, duration = await self._decode_and_chunk_speech_async(audio_data)
-
-        chunk_start_offsets: list[float] = [0.0]
-
-        for chunk in chunks[:-1]:
-            chunk_start_offsets.append(
-                chunk_start_offsets[-1] + chunk.shape[-1] / self.asr_config.sample_rate
-            )
+        whisper_timestamps = self._use_whisper_timestamps(request)
+        chunks, duration, timings = await self._decode_and_chunk_speech_async(
+            audio_data, whisper_timestamps
+        )
+        if timings is None:
+            timings = [ChunkTiming(0.0)]
+            for chunk in chunks[:-1]:
+                offset = timings[-1].audio_offset
+                timings.append(
+                    ChunkTiming(offset + chunk.shape[-1] / self.asr_config.sample_rate)
+                )
 
         if request.language is None and getattr(
             self.model_cls, "supports_explicit_language_detection", False
@@ -315,7 +350,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             parsed_prompt: DictPrompt
             if request.response_format == "verbose_json":
                 parsed_prompt = parse_enc_dec_prompt(prompt)
-                parsed_prompt = self._preprocess_verbose_prompt(parsed_prompt)
+                parsed_prompt = self._preprocess_verbose_prompt(
+                    parsed_prompt, whisper_timestamps
+                )
             else:
                 parsed_prompt = parse_model_prompt(self.model_config, prompt)
 
@@ -323,9 +360,11 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         engine_inputs = await self.renderer.render_cmpl_async(parsed_prompts)
 
-        return engine_inputs, duration, chunk_start_offsets
+        return engine_inputs, duration, timings
 
-    def _preprocess_verbose_prompt(self, prompt: EncoderDecoderDictPrompt):
+    def _preprocess_verbose_prompt(
+        self, prompt: EncoderDecoderDictPrompt, whisper_timestamps: bool = False
+    ):
         dec_prompt = prompt["decoder_prompt"]
 
         if not (isinstance(dec_prompt, dict) and "prompt" in dec_prompt):
@@ -336,7 +375,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             )
 
         dec_prompt["prompt"] = dec_prompt["prompt"].replace(
-            "<|notimestamps|>", "<|0.00|>"
+            "<|notimestamps|>", "" if whisper_timestamps else "<|0.00|>"
         )
 
         return prompt
@@ -368,7 +407,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         log_probs: FlatLogprobs | list[dict[int, Logprob]],
         request: SpeechToTextRequest,
         segment_class: type[SpeechToTextSegment],
-        start_time: float = 0,
+        timing: ChunkTiming,
+        whisper_timestamps: bool = False,
     ) -> list[SpeechToTextSegment]:
         """Convert tokens to verbose segments.
 
@@ -382,10 +422,18 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         """
         BASE_OFFSET = 0.02
         init_token = self.tokenizer.encode("<|0.00|>", add_special_tokens=False)[0]
-        if tokens[-1] == self.tokenizer.eos_token_id:
+        if tokens and tokens[-1] == self.tokenizer.eos_token_id:
             tokens = tokens[:-1]
+        if not tokens:
+            return []
 
-        tokens_with_start = (init_token,) + tokens
+        generated_start = whisper_timestamps and (
+            init_token <= tokens[0] <= init_token + WHISPER_TIMESTAMP_STEPS
+        )
+        prefix_length = 0 if generated_start else 1
+        tokens_with_start = tokens if generated_start else (init_token,) + tokens
+        if len(tokens_with_start) < 2:
+            return []
         segments: list[SpeechToTextSegment] = []
         last_timestamp_start = 0
 
@@ -402,14 +450,15 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 end_timestamp = sliced_timestamp_tokens[-1] - init_token
                 text = self.tokenizer.decode(sliced_timestamp_tokens[1:-1])
                 text_bytes = text.encode("utf-8")
+                end = timing.audio_offset + BASE_OFFSET * end_timestamp
 
                 casting_segment = cast(
                     SpeechToTextSegment,
                     segment_class(
                         id=len(segments),
-                        seek=int(start_time),
-                        start=start_time + BASE_OFFSET * start_timestamp,
-                        end=start_time + BASE_OFFSET * end_timestamp,
+                        seek=int(timing.audio_offset),
+                        start=timing.segment_start(BASE_OFFSET * start_timestamp, end),
+                        end=end,
                         temperature=request.temperature,
                         text=text,
                         # The compression ratio measures
@@ -426,7 +475,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 last_timestamp_start = idx
                 avg_logprob = 0
             else:
-                avg_logprob += log_probs[idx - 1][token].logprob
+                avg_logprob += log_probs[idx - prefix_length][token].logprob
         return segments
 
     async def _create_speech_to_text(
@@ -497,7 +546,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         (
             engine_inputs,
             duration_s,
-            chunk_start_offsets,
+            chunk_timings,
         ) = await self._preprocess_speech_to_text(
             request=request,
             audio_data=audio_data,
@@ -540,6 +589,22 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         if request.response_format == "verbose_json":
             sampling_params.logprobs = 1
+        whisper_timestamps = self._use_whisper_timestamps(request)
+        if whisper_timestamps:
+            assert isinstance(sampling_params, SamplingParams)
+            timestamp_ids = self.tokenizer.encode("<|0.00|>", add_special_tokens=False)
+            if len(timestamp_ids) != 1 or self.tokenizer.eos_token_id is None:
+                raise VLLMValidationError(
+                    "Whisper timestamp and EOS tokens are required"
+                )
+            sampling_params.extra_args = {
+                **(sampling_params.extra_args or {}),
+                WHISPER_TIMESTAMP_RULES_KEY: (
+                    self._get_decoder_prompt_len(engine_inputs),
+                    timestamp_ids[0],
+                    self.tokenizer.eos_token_id,
+                ),
+            }
 
         engine_request_ids = [
             request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
@@ -623,17 +688,17 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 assert len(list_result_generator) == 1, (
                     "`max_audio_clip_s` is set to None, audio cannot be chunked"
                 )
-            assert len(chunk_start_offsets) == len(list_result_generator)
+            assert len(chunk_timings) == len(list_result_generator)
             result_generator = merge_async_iterators(*list_result_generator)
             async for idx, op in result_generator:
-                start_time = chunk_start_offsets[idx]
                 if request.response_format == "verbose_json":
                     assert op.outputs[0].logprobs
                     segments: list[SpeechToTextSegment] = self._get_verbose_segments(
                         tokens=tuple(op.outputs[0].token_ids),
                         segment_class=segment_class,
                         request=request,
-                        start_time=start_time,
+                        timing=chunk_timings[idx],
+                        whisper_timestamps=whisper_timestamps,
                         log_probs=op.outputs[0].logprobs,
                     )
 
