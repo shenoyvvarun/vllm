@@ -4,14 +4,16 @@
 import json
 import time
 from http import HTTPStatus
-from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, TypeAlias
 
 from fastapi import HTTPException, UploadFile
 from pydantic import (
     Field,
+    field_validator,
     model_validator,
 )
 
+import vllm.envs as envs
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
@@ -24,11 +26,18 @@ from vllm.sampling_params import (
 from vllm.utils import random_uuid
 
 from ..base.protocol import _LONG_INFO, TranscriptionResponseFormat
+from ..base.whisper_chunks import WhisperVadParameters
 
 if TYPE_CHECKING:
     import numpy as np
 
     from vllm.config import ModelConfig, SpeechToTextConfig
+
+
+FallbackTemperatures = Annotated[
+    list[Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]],
+    Field(min_length=1, max_length=6),
+]
 
 
 class TranscriptionResponseStreamChoice(OpenAIBaseModel):
@@ -82,6 +91,9 @@ class TranscriptionRequest(OpenAIBaseModel):
     should match the audio language.
     """
 
+    condition_on_previous_text: bool = False
+    """Keep audio chunks independent of previously transcribed text."""
+
     response_format: TranscriptionResponseFormat = Field(default="json")
     """
     The format of the output, in one of these options: `json`, `text`, `srt`,
@@ -100,6 +112,23 @@ class TranscriptionRequest(OpenAIBaseModel):
     There is no additional latency for segment timestamps, but generating word
     timestamps incurs additional latency.
     """
+
+    word_timestamps: bool = False
+    """Request word timestamps in verbose JSON."""
+
+    hallucination_silence_threshold: float | None = Field(
+        default=None, ge=0.0, allow_inf_nan=False
+    )
+    """Silence duration in seconds around suspected Whisper hallucinations."""
+
+    no_speech_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    """Skip all-zero audio and Whisper chunks above this no-speech probability."""
+
+    vad_filter: bool | None = None
+    """Enable or disable Silero speech windows for Whisper transcription."""
+
+    vad_parameters: WhisperVadParameters | None = None
+    """Silero settings supplied as a JSON object in multipart form requests."""
 
     stream: bool | None = False
     """When set, it will enable output to be streamed in a similar fashion
@@ -133,20 +162,25 @@ class TranscriptionRequest(OpenAIBaseModel):
     n: int = 1
     """The number of beams to be used in beam search."""
 
+    best_of: int | None = Field(default=None, ge=1, le=envs.VLLM_MAX_N_SEQUENCES)
+    """Number of candidates to sample per Whisper chunk at positive temperatures."""
+
     length_penalty: float = 1.0
     """Length penalty to be used for beam search."""
 
     include_stop_str_in_output: bool = False
     """Whether to include the stop strings in output text."""
 
-    temperature: float = Field(default=0.0)
-    """The sampling temperature, between 0 and 1.
+    temperature: float | FallbackTemperatures = 0.0
+    """A sampling temperature or an increasing ladder for Whisper fallback."""
 
-    Higher values like 0.8 will make the output more random, while lower values
-    like 0.2 will make it more focused / deterministic. If set to 0, the model
-    will use [log probability](https://en.wikipedia.org/wiki/Log_probability)
-    to automatically increase the temperature until certain thresholds are hit.
-    """
+    compression_ratio_threshold: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False
+    )
+    """Retry Whisper output when its token compression ratio exceeds this value."""
+
+    log_prob_threshold: float | None = Field(default=None, le=0, allow_inf_nan=False)
+    """Retry Whisper output when its mean token log probability is below this value."""
 
     watermarking: bool | None = None
     """Whether to apply the engine's configured watermark to this request."""
@@ -169,6 +203,9 @@ class TranscriptionRequest(OpenAIBaseModel):
 
     frequency_penalty: float | None = 0.0
     """The frequency penalty to use for sampling."""
+
+    no_repeat_ngram_size: int | None = Field(default=None, ge=0, lt=2**31)
+    """Block repeated token n-grams during decoding. Zero disables blocking."""
 
     repetition_penalty: float | None = None
     """The repetition penalty to use for sampling."""
@@ -220,7 +257,7 @@ class TranscriptionRequest(OpenAIBaseModel):
         n = self.n if self.n is not None else 1
 
         # NOTE: Temp 0 is a different fallback than completions
-        if (temperature := self.temperature) is None:
+        if (temperature := self.initial_temperature) is None:
             temperature = default_sampling_params.get("temperature", 0)
 
         return BeamSearchParams(
@@ -233,7 +270,11 @@ class TranscriptionRequest(OpenAIBaseModel):
         )
 
     def to_sampling_params(
-        self, default_max_tokens: int, default_sampling_params: dict | None = None
+        self,
+        default_max_tokens: int,
+        default_sampling_params: dict | None = None,
+        *,
+        temperature: float | None = None,
     ) -> SamplingParams:
         max_tokens = default_max_tokens
 
@@ -241,7 +282,9 @@ class TranscriptionRequest(OpenAIBaseModel):
             default_sampling_params = {}
 
         # Default parameters
-        if (temperature := self.temperature) is None:
+        if temperature is None:
+            temperature = self.initial_temperature
+        if temperature is None:
             temperature = default_sampling_params.get(
                 "temperature", self._DEFAULT_SAMPLING_PARAMS["temperature"]
             )
@@ -264,7 +307,15 @@ class TranscriptionRequest(OpenAIBaseModel):
                 self._DEFAULT_SAMPLING_PARAMS["repetition_penalty"],
             )
 
+        extra_args = self.vllm_xargs
+        if self.no_repeat_ngram_size is not None:
+            extra_args = (extra_args or {}) | {
+                "no_repeat_ngram_size": self.no_repeat_ngram_size
+            }
+
         return SamplingParams.from_optional(
+            n=(self.best_of or 1) if temperature > 0 else 1,
+            logprobs=0 if self.best_of is not None else None,
             temperature=temperature,
             watermarking=self.watermarking,
             max_tokens=max_tokens,
@@ -278,9 +329,69 @@ class TranscriptionRequest(OpenAIBaseModel):
             output_kind=RequestOutputKind.DELTA
             if self.stream
             else RequestOutputKind.FINAL_ONLY,
-            extra_args=self.vllm_xargs,
+            extra_args=extra_args,
             skip_clone=True,  # Created fresh per request, safe to skip clone
         )
+
+    @property
+    def initial_temperature(self) -> float:
+        if isinstance(self.temperature, list):
+            return self.temperature[0]
+        return self.temperature
+
+    @field_validator("condition_on_previous_text")
+    @classmethod
+    def validate_condition_on_previous_text(cls, value: bool) -> bool:
+        if value:
+            raise VLLMValidationError(
+                "condition_on_previous_text=true is unsupported. "
+                "Use false to transcribe chunks independently.",
+                parameter="condition_on_previous_text",
+            )
+        return value
+
+    @model_validator(mode="after")
+    def validate_best_of_seed(self) -> "TranscriptionRequest":
+        if (
+            self.best_of is not None
+            and self.seed is not None
+            and self.seed > _LONG_INFO.max - (self.best_of - 1)
+        ):
+            raise VLLMValidationError(
+                "seed plus best_of - 1 must fit in a signed 64-bit integer",
+                parameter="seed",
+            )
+        return self
+
+    @field_validator("temperature", mode="before")
+    @classmethod
+    def parse_temperature(cls, value):
+        if isinstance(value, str) and value.lstrip().startswith("["):
+            return json.loads(value)
+        return value
+
+    @field_validator("temperature")
+    @classmethod
+    def validate_temperature_ladder(cls, value):
+        if isinstance(value, list) and any(
+            left >= right for left, right in zip(value, value[1:])
+        ):
+            raise ValueError("temperature ladder must be strictly increasing")
+        return value
+
+    @field_validator("vad_parameters", mode="before")
+    @classmethod
+    def parse_vad_parameters(cls, value):
+        return json.loads(value) if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def validate_vad_filter(self) -> "TranscriptionRequest":
+        if self.vad_filter is False and self.vad_parameters is not None:
+            raise VLLMValidationError(
+                "vad_parameters require vad_filter to be enabled",
+                parameter="vad_parameters",
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -363,11 +474,7 @@ class TranscriptionSegment(OpenAIBaseModel):
     """End time of the segment in seconds."""
 
     no_speech_prob: float | None = None
-    """Probability of no speech in the segment.
-
-    If the value is higher than 1.0 and the `avg_logprob` is below -1, consider
-    this segment silent.
-    """
+    """Whisper's no-speech probability for the audio chunk containing this segment."""
 
     seek: int
     """Seek offset of the segment."""

@@ -10,7 +10,10 @@ you can use the [official OpenAI Python client](https://github.com/openai/openai
 
 Code example: [examples/speech_to_text/openai/openai_transcription_client.py](../../../examples/speech_to_text/openai/openai_transcription_client.py)
 
-NOTE: beam search is currently supported in the transcriptions endpoint for encoder-decoder multimodal models, e.g., whisper, but highly inefficient as work for handling the encoder/decoder cache is actively ongoing. This is an active point of ongoing optimization and will be handled properly in the very near future.
+Online beam search is available for encoder-decoder models such as Whisper. In
+this experiment, Model Runner V2 reuses Whisper's encoder output across beams
+for the same audio chunk on requests without LoRA. The per-worker cache holds
+up to 32 MiB. Each beam step still starts a separate decoder request.
 
 ### API Enforced Limits
 
@@ -27,6 +30,70 @@ vLLM sizes these models for the longest audio those two decode limits and
 changes that size, but not the audio the API accepts.
 
 The Transformers modeling backend needs Transformers 5.23 or later for transcription.
+
+### Experimental Speech-Aware Whisper Timestamps
+
+On Model Runner V2, the Whisper timestamp processor can constrain segment
+timestamp tokens to valid pairs in recording order. The serving path also uses
+Silero to split long recordings at speech boundaries and to keep leading audio
+padding out of the reported start time.
+
+In the environment where vLLM and its audio dependencies are installed, run:
+
+```bash
+uv pip install silero-vad==6.2.0 onnxruntime==1.23.2
+vllm serve openai/whisper-large-v3-turbo \
+  --logits-processors \
+  vllm.model_executor.models.whisper_timestamp_logits_processor:WhisperTimestampLogitsProcessor
+```
+
+Send a transcription with `response_format=verbose_json` and greedy decoding
+(`temperature=0`). The example uses the standard vLLM upload and decode limits.
+For recordings longer than the default decode limit, set
+`VLLM_MAX_AUDIO_DECODE_DURATION_S` to an appropriate limit before starting the server.
+
+The same server option also uses speech-aware windows for long Whisper
+transcriptions with `response_format=json`, a non-empty `prompt`, and beam
+search disabled. The response uses the standard JSON transcript schema.
+
+Whisper transcription requests can explicitly enable Silero with
+`-F vad_filter=true`, including for audio shorter than a Whisper window.
+Silero VAD requires audio chunking and standard sampling. Send
+`vad_parameters` as a JSON object in the multipart form. Supplying settings
+also enables Silero.
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
+  -F model=openai/whisper-large-v3-turbo -F file=@audio.wav \
+  -F response_format=verbose_json -F vad_filter=true \
+  -F 'vad_parameters={"threshold":0.2,"neg_threshold":0.05,"min_silence_duration_ms":1500,"speech_pad_ms":400}'
+```
+
+Supported settings are `threshold` (default `0.5`), `neg_threshold` (Silero's
+default when omitted), `min_speech_duration_ms` (default `250`),
+`min_silence_duration_ms` (default `1000`), and `speech_pad_ms` (default
+`400`). The server retains the original timeline and limits padding to the
+model's window size. If Silero finds no speech windows, the server uses
+ordinary chunking. Set `vad_filter=false` to use ordinary chunking explicitly.
+Omitting both fields preserves the server's automatic behavior described above.
+
+Set `VLLM_WHISPER_EXTENDED_METADATA=1` before starting the server to enable
+extended metadata for greedy Whisper `verbose_json` transcriptions. This
+experiment uses the local checkpoint, raw logprobs, and the timestamp
+processor. Requests with LoRA or beam search use their existing decoding paths.
+
+- Use `timestamp_granularities[]=word` or `word_timestamps=true` to return word
+  intervals. Alignment loads an eager copy of the same checkpoint on the GPU
+  and uses cross-attention over the decoded text.
+- With word timestamps enabled, set `hallucination_silence_threshold=2.0` to
+  suppress suspected hallucinated segments inside a non-speech gap longer
+  than two seconds. The filter checks word alignment and Silero speech bounds
+  after decoding. It removes the segment and its words from the response
+  and preserves the original timestamps of the remaining speech. The threshold
+  must be finite and non-negative. Omitting the threshold disables this filter.
+- Each returned segment carries the raw `no_speech_prob` for its audio chunk.
+  Set `no_speech_threshold` between 0 and 1 to filter chunks above that score
+  and all-zero audio. The score remains the model's unfiltered probability.
 
 ### Uploading Audio Files
 
@@ -79,8 +146,40 @@ The Transcriptions API supports uploading audio files in various formats includi
 - `response_format`: Format of the response ("json", "text", "verbose_json", or
   "diarized_json") (optional)
 - `temperature`: Sampling temperature between 0 and 1 (optional)
+- `condition_on_previous_text`: Defaults to `false` and transcribes each chunk
+  independently of earlier output. Explicit `false` uses the same behavior.
+  The API rejects `true` and malformed values with HTTP 400.
 
 For the complete list of supported parameters including sampling parameters and vLLM extensions, see the [protocol definitions](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/speech_to_text/transcription/protocol.py).
+
+For non-streaming Whisper transcriptions, a scalar `temperature=0` starts
+with greedy decoding and retries a chunk at the next temperature in
+`[0, 0.2, 0.4, 0.6, 0.8, 1.0]` when the result is empty, too repetitive, or
+below the mean token log-probability threshold. A JSON array in the multipart
+`temperature` field, such as `-F 'temperature=[0,0.2,0.4]'`, sets the ladder
+for the request. The ladder accepts one to six strictly increasing values
+between 0 and 1.
+
+Use `compression_ratio_threshold` (default `1.35`) and
+`log_prob_threshold` (default `-1.0`) to adjust the retry checks. The
+server keeps the first passing result for each chunk or the last attempt
+if the ladder runs out. In `verbose_json`, each segment reports its selected
+attempt's temperature. Streaming and beam search use a single scalar.
+
+For non-streaming Whisper sampling, send `-F best_of=10 -F temperature=0.7`
+to sample ten candidates per chunk and return the one with the highest
+length-normalized log probability. The limit is `VLLM_MAX_N_SEQUENCES`.
+For a temperature ladder, each positive-temperature attempt uses `best_of`
+and the greedy attempt decodes once. The fallback checks use the winning
+candidate from each attempt.
+
+To block repeated token trigrams, send `-F no_repeat_ngram_size=3`.
+Positive values require standard sampling on Model Runner V2 with
+`vllm.model_executor.models.ming_v3_asr_logits_processor:NoRepeatNGramLogitsProcessor`
+registered via `--logits-processors`. The processor checks the decoder
+history for each audio chunk, including any decoder prompt. An explicit
+`no_repeat_ngram_size` overrides the same key in `vllm_xargs`, and zero
+disables blocking.
 
 **Response Format:**
 

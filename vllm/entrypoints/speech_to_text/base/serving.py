@@ -3,12 +3,13 @@
 import asyncio
 import io
 import math
+import os
 import time
 import zlib
-from collections.abc import AsyncGenerator, Callable, Set
+from collections.abc import AsyncGenerator, Callable, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
-from typing import Final, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
 
 import numpy as np
 from fastapi import Request
@@ -31,6 +32,17 @@ from vllm.inputs import EncoderDecoderInput, EngineInput
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.model_executor.models import SupportsTranscription
+from vllm.model_executor.models.ming_v3_asr_logits_processor import (
+    NoRepeatNGramLogitsProcessor,
+)
+from vllm.model_executor.models.whisper_timestamp_logits_processor import (
+    # The serving code writes settings under the key the sampler reads.
+    WHISPER_TIMESTAMP_RULES_KEY,
+    # The parser and sampler agree on the model's timestamp range.
+    WHISPER_TIMESTAMP_STEPS,
+    # The configured class also acts as the operator's opt-in.
+    WhisperTimestampLogitsProcessor,
+)
 from vllm.multimodal.audio import AudioResampler, get_audio_duration, split_audio
 from vllm.multimodal.media.audio import load_audio
 from vllm.outputs import RequestOutput
@@ -41,12 +53,14 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.async_utils import make_async_with_semaphore, merge_async_iterators
 
 from ..transcription.protocol import (
+    TranscriptionRequest,
     TranscriptionResponse,
     TranscriptionResponseDiarized,
     TranscriptionResponseStreamChoice,
     TranscriptionResponseVerbose,
     TranscriptionSegment,
     TranscriptionStreamResponse,
+    TranscriptionWord,
 )
 from ..translation.protocol import (
     TranslationResponse,
@@ -55,6 +69,20 @@ from ..translation.protocol import (
     TranslationSegment,
     TranslationStreamResponse,
 )
+from .fallback import (
+    COMPRESSION_RATIO_THRESHOLD,
+    LOGPROB_THRESHOLD,
+    TEMPERATURES,
+    FallbackOutput,
+    generate_with_temperature_fallback,
+    select_whisper_candidate,
+)
+
+# Keep speech detection and the timing metadata in a Whisper-specific helper.
+from .whisper_chunks import ChunkTiming, WhisperVadParameters, split_whisper_speech
+
+if TYPE_CHECKING:
+    from .whisper_word_alignment import WhisperWordAligner
 
 SpeechToTextResponse: TypeAlias = (
     TranscriptionResponse | TranslationResponse | TranscriptionResponseDiarized
@@ -162,11 +190,122 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
     def shutdown(self) -> None:
         self._preprocess_executor.shutdown(wait=False)
+        if executor := self.__dict__.get("_whisper_alignment_executor"):
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    @cached_property
+    def _whisper_alignment_executor(self) -> ThreadPoolExecutor:
+        return ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper-align")
+
+    @cached_property
+    def _whisper_word_aligner(self) -> "WhisperWordAligner":
+        from .whisper_word_alignment import WhisperWordAligner
+
+        return WhisperWordAligner(self.model_config.model, self.model_config.revision)
+
+    def _align_whisper_words(
+        self,
+        audio: list[np.ndarray],
+        segments: list[list[SpeechToTextSegment]],
+        timings: list[ChunkTiming],
+        language: str,
+        silence_threshold: float | None,
+    ) -> tuple[list[list[SpeechToTextSegment]], list[TranscriptionWord]]:
+        from .whisper_word_alignment import find_hallucinations_in_silence
+
+        segment_parts: list[list[SpeechToTextSegment]] = []
+        words: list[TranscriptionWord] = []
+        for chunk, chunk_segments, timing in zip(audio, segments, timings, strict=True):
+            tokens = [segment.tokens for segment in chunk_segments]
+            alignments = (
+                self._whisper_word_aligner.words(
+                    chunk,
+                    tokens,
+                    timing,
+                    language,
+                    score_words=silence_threshold is not None,
+                )
+                if any(tokens) and np.any(chunk)
+                else [[] for _ in chunk_segments]
+            )
+            rejected = (
+                find_hallucinations_in_silence(
+                    chunk,
+                    int(self.asr_config.sample_rate),
+                    timing,
+                    [(segment.start, segment.end) for segment in chunk_segments],
+                    alignments,
+                    silence_threshold,
+                )
+                if silence_threshold is not None
+                else [False] * len(chunk_segments)
+            )
+            kept_segments = []
+            for segment, aligned, reject in zip(
+                chunk_segments, alignments, rejected, strict=True
+            ):
+                if not reject:
+                    kept_segments.append(segment)
+                    words.extend(word.timestamp for word in aligned)
+            segment_parts.append(kept_segments)
+        return segment_parts, words
+
+    @property
+    def _is_whisper(self) -> bool:
+        return getattr(self.model_config.hf_config, "model_type", None) == "whisper"
+
+    # The model and its configured processors stay fixed for this server.
+    @cached_property
+    def _whisper_timestamp_processor_enabled(self) -> bool:
+        # vLLM accepts either a processor class or its module-and-class string.
+        processor = WhisperTimestampLogitsProcessor
+        name = f"{processor.__module__}:{processor.__name__}"
+        # Treat an unset processor list as empty.
+        configured = self.model_config.logits_processors or ()
+        # Require the Whisper tokenizer and an explicit processor registration.
+        return self._is_whisper and (name in configured or processor in configured)
+
+    @cached_property
+    def _no_repeat_ngram_processor_enabled(self) -> bool:
+        processor = NoRepeatNGramLogitsProcessor
+        name = f"{processor.__module__}:{processor.__name__}"
+        configured = self.model_config.logits_processors or ()
+        return name in configured or processor in configured
+
+    def _use_whisper_speech_windows(self, request: SpeechToTextRequest) -> bool:
+        if isinstance(request, TranscriptionRequest):
+            if request.vad_filter is not None:
+                return request.vad_filter
+            if request.vad_parameters is not None:
+                return True
+
+        return (
+            (
+                request.response_format == "verbose_json"
+                or (
+                    self.task_type == "transcribe"
+                    and request.response_format == "json"
+                    and bool(request.prompt.strip())
+                )
+            )
+            and not request.use_beam_search
+            and self._whisper_timestamp_processor_enabled
+        )
+
+    def _use_whisper_timestamps(self, request: SpeechToTextRequest) -> bool:
+        return (
+            request.response_format == "verbose_json"
+            and not request.use_beam_search
+            and self._whisper_timestamp_processor_enabled
+        )
 
     def _decode_and_chunk_speech(
         self,
         audio_data: bytes,
-    ) -> tuple[list[np.ndarray], float]:
+        # Select detection-based windows only for the experimental Whisper path.
+        speech_aware: bool = False,
+        vad_parameters: WhisperVadParameters | None = None,
+    ) -> tuple[list[np.ndarray], float, list[ChunkTiming] | None]:
         # Decode audio bytes.  For container formats (MP4, M4A, WebM) that
         # soundfile cannot detect from a BytesIO stream, _load_audio_bytes
         # transparently falls back to ffmpeg via an in-memory fd.
@@ -193,25 +332,45 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             raise ValueError("Invalid or unsupported audio file.") from exc
 
         duration = get_audio_duration(y=y, sr=sr)
+        max_clip_s = self.asr_config.max_audio_clip_s
         do_split_audio = self.asr_config.allow_audio_chunking and (
-            self.asr_config.max_audio_clip_s is not None
-            and duration > self.asr_config.max_audio_clip_s
+            max_clip_s is not None and duration > max_clip_s
         )
 
-        if not do_split_audio:
-            chunks = [y]
-        else:
-            assert self.asr_config.max_audio_clip_s is not None
-            assert self.asr_config.min_energy_split_window_size is not None
-            chunks = split_audio(
-                audio_data=y,
-                sample_rate=int(sr),
-                max_clip_duration_s=self.asr_config.max_audio_clip_s,
-                overlap_duration_s=self.asr_config.overlap_chunk_second,
-                min_energy_window_size=self.asr_config.min_energy_split_window_size,
-            )
+        # An explicit request applies Silero even within one model window.
+        if (
+            speech_aware
+            and max_clip_s is not None
+            and (do_split_audio or vad_parameters is not None)
+        ):
+            # Produce bounded speech windows with offsets from the original audio.
+            speech_chunks = split_whisper_speech(y, int(sr), max_clip_s, vad_parameters)
+            if speech_chunks:
+                return (
+                    # Send only the audio slices to the request renderer.
+                    [chunk for chunk, _ in speech_chunks],
+                    # Usage and response duration still describe the whole upload.
+                    duration,
+                    # Keep the timings in the same order as the slices.
+                    [timing for _, timing in speech_chunks],
+                )
 
-        return chunks, duration
+        if not do_split_audio:
+            # An audio file that fits in one window starts at recording time zero.
+            return [y], duration, None
+
+        # Use the existing energy-based splitter when no speech windows are used.
+        assert max_clip_s is not None
+        assert self.asr_config.min_energy_split_window_size is not None
+        chunks = split_audio(
+            audio_data=y,
+            sample_rate=int(sr),
+            max_clip_duration_s=max_clip_s,
+            overlap_duration_s=self.asr_config.overlap_chunk_second,
+            min_energy_window_size=self.asr_config.min_energy_split_window_size,
+        )
+        # None tells preprocessing to reconstruct offsets from chunk lengths.
+        return chunks, duration, None
 
     async def _detect_language(
         self,
@@ -273,7 +432,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         audio_data: bytes,
         request_id: str,
         data_parallel_rank: int | None = None,
-    ) -> tuple[list[EngineInput], float, list[float]]:
+        metadata_audio: list[np.ndarray] | None = None,
+    ) -> tuple[list[EngineInput], float, list[ChunkTiming]]:
         # Validate request
         request.language = self.model_cls.validate_language(request.language)
         request.to_language = (
@@ -283,14 +443,27 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         )
 
         # Run cpu intensive preprocess step in a separate thread pool executor.
-        chunks, duration = await self._decode_and_chunk_speech_async(audio_data)
-
-        chunk_start_offsets: list[float] = [0.0]
-
-        for chunk in chunks[:-1]:
-            chunk_start_offsets.append(
-                chunk_start_offsets[-1] + chunk.shape[-1] / self.asr_config.sample_rate
-            )
+        speech_aware = self._use_whisper_speech_windows(request)
+        vad_parameters = None
+        if isinstance(request, TranscriptionRequest) and (
+            request.vad_filter is True or request.vad_parameters is not None
+        ):
+            vad_parameters = request.vad_parameters or WhisperVadParameters()
+        chunks, duration, timings = await self._decode_and_chunk_speech_async(
+            audio_data, speech_aware, vad_parameters
+        )
+        if metadata_audio is not None:
+            metadata_audio.extend(chunks)
+        if timings is None:
+            # Ordinary chunks cover the recording consecutively from time zero.
+            timings = [ChunkTiming(0.0)]
+            # Each chunk except the last supplies the next chunk's start.
+            for chunk in chunks[:-1]:
+                offset = timings[-1].audio_offset
+                # Advance by the actual samples in this chunk, converted to seconds.
+                timings.append(
+                    ChunkTiming(offset + chunk.shape[-1] / self.asr_config.sample_rate)
+                )
 
         if request.language is None and getattr(
             self.model_cls, "supports_explicit_language_detection", False
@@ -303,6 +476,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             )
 
         parsed_prompts: list[DictPrompt] = []
+        whisper_timestamps = self._use_whisper_timestamps(request)
         for chunk in chunks:
             stt_params = request.build_stt_params(
                 audio=chunk,
@@ -315,7 +489,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             parsed_prompt: DictPrompt
             if request.response_format == "verbose_json":
                 parsed_prompt = parse_enc_dec_prompt(prompt)
-                parsed_prompt = self._preprocess_verbose_prompt(parsed_prompt)
+                # Let active requests generate their own first timestamp token.
+                parsed_prompt = self._preprocess_verbose_prompt(
+                    parsed_prompt, whisper_timestamps=whisper_timestamps
+                )
             else:
                 parsed_prompt = parse_model_prompt(self.model_config, prompt)
 
@@ -323,9 +500,13 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         engine_inputs = await self.renderer.render_cmpl_async(parsed_prompts)
 
-        return engine_inputs, duration, chunk_start_offsets
+        # Carry the timeline for each engine input into the response formatter.
+        return engine_inputs, duration, timings
 
-    def _preprocess_verbose_prompt(self, prompt: EncoderDecoderDictPrompt):
+    # The default preserves the existing verbose prompt for other requests.
+    def _preprocess_verbose_prompt(
+        self, prompt: EncoderDecoderDictPrompt, whisper_timestamps: bool = False
+    ):
         dec_prompt = prompt["decoder_prompt"]
 
         if not (isinstance(dec_prompt, dict) and "prompt" in dec_prompt):
@@ -335,8 +516,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 value=type(dec_prompt).__name__,
             )
 
+        # Opted-in requests let the processor pick a start. The legacy path seeds it.
         dec_prompt["prompt"] = dec_prompt["prompt"].replace(
-            "<|notimestamps|>", "<|0.00|>"
+            "<|notimestamps|>", "" if whisper_timestamps else "<|0.00|>"
         )
 
         return prompt
@@ -366,9 +548,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         self,
         tokens: tuple,
         log_probs: FlatLogprobs | list[dict[int, Logprob]],
-        request: SpeechToTextRequest,
+        temperature: float,
         segment_class: type[SpeechToTextSegment],
-        start_time: float = 0,
+        # The audio offset and optional detected onset for this engine output.
+        timing: ChunkTiming,
+        # Indicates whether the first timestamp was generated by the sampler.
+        whisper_timestamps: bool = False,
     ) -> list[SpeechToTextSegment]:
         """Convert tokens to verbose segments.
 
@@ -377,15 +562,27 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         If the tokens do not include timestamp information,
         the segments may not be generated correctly.
 
-        Note: No_speech_prob field is not supported
-        in this implementation and will be None. See docs for details.
         """
         BASE_OFFSET = 0.02
         init_token = self.tokenizer.encode("<|0.00|>", add_special_tokens=False)[0]
-        if tokens[-1] == self.tokenizer.eos_token_id:
+        # Drop the terminal marker so the parser sees only segment content.
+        if tokens and tokens[-1] == self.tokenizer.eos_token_id:
             tokens = tokens[:-1]
+        # There can be no segment if the decoder supplied no content.
+        if not tokens:
+            return []
 
-        tokens_with_start = (init_token,) + tokens
+        # Use the first model token only if it lies in Whisper's timestamp range.
+        generated_start = whisper_timestamps and (
+            init_token <= tokens[0] <= init_token + WHISPER_TIMESTAMP_STEPS
+        )
+        # Count any inserted token so later log probabilities stay aligned.
+        prefix_length = 0 if generated_start else 1
+        # Adding a second opening marker would create an empty first segment.
+        tokens_with_start = tokens if generated_start else (init_token,) + tokens
+        # A single timestamp alone cannot mark both boundaries.
+        if len(tokens_with_start) < 2:
+            return []
         segments: list[SpeechToTextSegment] = []
         last_timestamp_start = 0
 
@@ -402,15 +599,20 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 end_timestamp = sliced_timestamp_tokens[-1] - init_token
                 text = self.tokenizer.decode(sliced_timestamp_tokens[1:-1])
                 text_bytes = text.encode("utf-8")
+                # Rebase Whisper's end token onto the original audio timeline.
+                end = timing.audio_offset + BASE_OFFSET * end_timestamp
 
                 casting_segment = cast(
                     SpeechToTextSegment,
                     segment_class(
                         id=len(segments),
-                        seek=int(start_time),
-                        start=start_time + BASE_OFFSET * start_timestamp,
-                        end=start_time + BASE_OFFSET * end_timestamp,
-                        temperature=request.temperature,
+                        # Keep the chunk location separate from the speech boundary.
+                        seek=int(timing.audio_offset),
+                        # Move a start in padding forward to the detected onset.
+                        start=timing.segment_start(BASE_OFFSET * start_timestamp, end),
+                        # Preserve the end time inferred by Whisper.
+                        end=end,
+                        temperature=temperature,
                         text=text,
                         # The compression ratio measures
                         # how compressible the generated text is.
@@ -426,7 +628,8 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 last_timestamp_start = idx
                 avg_logprob = 0
             else:
-                avg_logprob += log_probs[idx - 1][token].logprob
+                # A synthetic prefix has no entry in the decoder's log probabilities.
+                avg_logprob += log_probs[idx - prefix_length][token].logprob
         return segments
 
     async def _create_speech_to_text(
@@ -443,6 +646,18 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             return self.create_error_response(
                 "Streaming is not currently supported with beam search"
             )
+        if isinstance(request, TranscriptionRequest) and request.no_repeat_ngram_size:
+            if request.use_beam_search:
+                return self.create_error_response(
+                    "no_repeat_ngram_size requires standard sampling.",
+                    param="no_repeat_ngram_size",
+                )
+            if not self._no_repeat_ngram_processor_enabled:
+                return self.create_error_response(
+                    "no_repeat_ngram_size requires the server to register "
+                    "NoRepeatNGramLogitsProcessor.",
+                    param="no_repeat_ngram_size",
+                )
 
         error_check_ret = await self._check_model(request)
         if error_check_ret is not None:
@@ -484,6 +699,80 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             return self.create_error_response(
                 "verbose_json format doesn't support streaming case"
             )
+
+        temperatures: Sequence[float] = ()
+        compression_threshold = COMPRESSION_RATIO_THRESHOLD
+        logprob_threshold = LOGPROB_THRESHOLD
+        best_of = None
+        if isinstance(request, TranscriptionRequest):
+            best_of = request.best_of
+            if best_of is not None and (
+                not self._is_whisper
+                or request.stream
+                or request.use_beam_search
+                or request.response_format == "diarized_json"
+            ):
+                return self.create_error_response(
+                    "best_of requires non-streaming Whisper transcription "
+                    "without beam search.",
+                    param="best_of",
+                )
+            if (
+                request.vad_filter is not None or request.vad_parameters is not None
+            ) and not self._is_whisper:
+                return self.create_error_response(
+                    "Silero VAD controls require a Whisper transcription model",
+                    param="vad_filter",
+                )
+            if (request.vad_filter is True or request.vad_parameters is not None) and (
+                request.use_beam_search
+                or not self.asr_config.allow_audio_chunking
+                or self.asr_config.max_audio_clip_s is None
+            ):
+                return self.create_error_response(
+                    "Silero VAD requires audio chunking and standard sampling",
+                    param="vad_filter",
+                )
+            requested_ladder = isinstance(request.temperature, list)
+            custom_thresholds = (
+                request.compression_ratio_threshold is not None
+                or request.log_prob_threshold is not None
+            )
+            eligible = (
+                self._is_whisper
+                and not request.stream
+                and not request.use_beam_search
+                and request.response_format != "diarized_json"
+                and (requested_ladder or request.temperature == 0)
+            )
+            if eligible:
+                temperatures = (
+                    request.temperature
+                    if isinstance(request.temperature, list)
+                    else TEMPERATURES
+                )
+                if request.compression_ratio_threshold is not None:
+                    compression_threshold = request.compression_ratio_threshold
+                if request.log_prob_threshold is not None:
+                    logprob_threshold = request.log_prob_threshold
+            elif requested_ladder or custom_thresholds:
+                return self.create_error_response(
+                    "Whisper temperature fallback requires non-streaming "
+                    "transcription without beam search and a zero temperature "
+                    "or a temperature ladder."
+                )
+            if (
+                best_of is not None
+                and best_of > 1
+                and not any(
+                    t > 0 for t in temperatures or (request.initial_temperature,)
+                )
+            ):
+                return self.create_error_response(
+                    "best_of above 1 requires a positive sampling temperature.",
+                    param="best_of",
+                )
+
         request_id = f"{self.task_type}-{self._base_request_id(raw_request)}"
 
         request_metadata = RequestResponseMetadata(request_id=request_id)
@@ -491,23 +780,63 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             raw_request.state.request_metadata = request_metadata
 
         lora_request = self._maybe_get_adapters(request)
+        whisper_timestamps = self._use_whisper_timestamps(request)
+        whisper_metadata = (
+            whisper_timestamps
+            and lora_request is None
+            and isinstance(request, TranscriptionRequest)
+            and os.getenv("VLLM_WHISPER_EXTENDED_METADATA") == "1"
+        )
+        align_words = False
+        no_speech_threshold = None
+        hallucination_silence_threshold = None
+        if isinstance(request, TranscriptionRequest):
+            align_words = (
+                request.word_timestamps or "word" in request.timestamp_granularities
+            )
+            no_speech_threshold = request.no_speech_threshold
+            hallucination_silence_threshold = request.hallucination_silence_threshold
+            if hallucination_silence_threshold is not None and (
+                not align_words or not whisper_metadata
+            ):
+                return self.create_error_response(
+                    "hallucination_silence_threshold requires Whisper word timestamps "
+                    "with verbose_json, the timestamp processor, and "
+                    "VLLM_WHISPER_EXTENDED_METADATA=1 without beam search or LoRA.",
+                    param="hallucination_silence_threshold",
+                )
+            if (
+                align_words or no_speech_threshold is not None
+            ) and not whisper_metadata:
+                return self.create_error_response(
+                    "Whisper word timestamps and no-speech threshold require "
+                    "verbose_json, the timestamp processor, and "
+                    "VLLM_WHISPER_EXTENDED_METADATA=1 without beam search or LoRA."
+                )
+        metadata_audio: list[np.ndarray] | None = (
+            [] if align_words or no_speech_threshold is not None else None
+        )
 
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
 
         (
             engine_inputs,
             duration_s,
-            chunk_start_offsets,
+            # Match each engine input with its position on the original recording.
+            chunk_timings,
         ) = await self._preprocess_speech_to_text(
             request=request,
             audio_data=audio_data,
             request_id=request_id,
             data_parallel_rank=data_parallel_rank,
+            metadata_audio=metadata_audio,
         )
 
         # Schedule the request and get the result generator.
         max_model_len = self.model_config.max_model_len
-        list_result_generator: list[AsyncGenerator[RequestOutput, None]] | None = None
+        list_result_generator: list[
+            AsyncGenerator[RequestOutput | FallbackOutput, None]
+        ] = []
 
         input_len = (
             SpeechToTextBaseServing._get_decoder_prompt_len(engine_inputs)
@@ -540,12 +869,73 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         if request.response_format == "verbose_json":
             sampling_params.logprobs = 1
+        # Add private sampler settings only for an eligible request.
+        if whisper_timestamps:
+            # The opt-in check excludes beam search, which uses a different type.
+            assert isinstance(sampling_params, SamplingParams)
+            # Derive the timestamp base ID from this model's tokenizer.
+            timestamp_ids = self.tokenizer.encode("<|0.00|>", add_special_tokens=False)
+            # The rules require a single zero-time token and a known ending token.
+            if len(timestamp_ids) != 1 or self.tokenizer.eos_token_id is None:
+                raise VLLMValidationError(
+                    "Whisper timestamp and EOS tokens are required"
+                )
+            sampling_params.extra_args = {
+                # Preserve settings supplied by the existing request path.
+                **(sampling_params.extra_args or {}),
+                WHISPER_TIMESTAMP_RULES_KEY: (
+                    # Ignore the prompt when searching for generated timestamps.
+                    self._get_decoder_prompt_len(engine_inputs),
+                    # The first timestamp ID marks the start of the token range.
+                    timestamp_ids[0],
+                    # The ending token remains available after a closed segment.
+                    self.tokenizer.eos_token_id,
+                ),
+            }
+        if whisper_metadata:
+            assert isinstance(sampling_params, SamplingParams)
+            if self.model_config.logprobs_mode != "raw_logprobs":
+                return self.create_error_response(
+                    "Whisper no-speech scoring requires raw logprobs"
+                )
+            prompt = cast(EncoderDecoderInput, engine_inputs[0])["decoder_prompt"]
+            prompt_ids = prompt["prompt_token_ids"]
+            sot = self.tokenizer.convert_tokens_to_ids("<|startoftranscript|>")
+            no_speech = self.tokenizer.convert_tokens_to_ids("<|nospeech|>")
+            sot_index = prompt_ids.index(sot)
+            # Score the vocabulary at SOT, before generation suppresses this token.
+            scores = np.full((len(prompt_ids) - sot_index - 1, 1), -1, dtype=np.int32)
+            scores[0, 0] = no_speech
+            sampling_params.prompt_logprob_start = sot_index
+            sampling_params.prompt_logprob_token_ids = scores
+
+        fallback_attempts: list[SamplingParams] = []
+        if temperatures:
+            assert isinstance(request, TranscriptionRequest)
+            assert isinstance(sampling_params, SamplingParams)
+            if sampling_params.logprobs is None:
+                # Zero returns the sampled token's logprob without top alternatives.
+                sampling_params.logprobs = 0
+            fallback_attempts.append(sampling_params)
+            for retry_temperature in temperatures[1:]:
+                # Greedy SamplingParams discard top-p, top-k and min-p.
+                attempt = request.to_sampling_params(
+                    max_tokens,
+                    self.default_sampling_params,
+                    temperature=retry_temperature,
+                )
+                attempt.logprobs = sampling_params.logprobs
+                attempt.extra_args = sampling_params.extra_args
+                attempt.prompt_logprob_start = sampling_params.prompt_logprob_start
+                attempt.prompt_logprob_token_ids = (
+                    sampling_params.prompt_logprob_token_ids
+                )
+                fallback_attempts.append(attempt)
 
         engine_request_ids = [
             request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
             for idx in range(len(engine_inputs))
         ]
-        list_result_generator = []
         try:
             for request_id_item, engine_input in zip(engine_request_ids, engine_inputs):
                 self._log_inputs(
@@ -561,11 +951,26 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     else await self._get_trace_headers(raw_request.headers)
                 )
 
+                generator: AsyncGenerator[RequestOutput | FallbackOutput, None]
                 if isinstance(sampling_params, BeamSearchParams):
                     generator = self.beam_search(
                         prompt=engine_input,
                         params=sampling_params,
                         request_id=request_id_item,
+                        lora_request=lora_request,
+                        trace_headers=trace_headers,
+                        data_parallel_rank=data_parallel_rank,
+                    )
+                elif fallback_attempts:
+                    generator = generate_with_temperature_fallback(
+                        self.engine_client,
+                        engine_input,
+                        fallback_attempts,
+                        request_id_item,
+                        self.model_config.get_vocab_size(),
+                        compression_threshold,
+                        logprob_threshold,
+                        eos_token_id=self.tokenizer.eos_token_id,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
                         data_parallel_rank=data_parallel_rank,
@@ -608,7 +1013,11 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             )
         # Non-streaming response.
         try:
-            assert list_result_generator is not None
+            initial_temperature = (
+                request.initial_temperature
+                if isinstance(request, TranscriptionRequest)
+                else request.temperature
+            )
             chunk_segment_parts: list[list[SpeechToTextSegment]] = [
                 [] for _ in list_result_generator
             ]
@@ -623,29 +1032,82 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 assert len(list_result_generator) == 1, (
                     "`max_audio_clip_s` is set to None, audio cannot be chunked"
                 )
-            assert len(chunk_start_offsets) == len(list_result_generator)
+            # Each decoder stream needs a corresponding chunk time reference.
+            assert len(chunk_timings) == len(list_result_generator)
             result_generator = merge_async_iterators(*list_result_generator)
-            async for idx, op in result_generator:
-                start_time = chunk_start_offsets[idx]
+            async for idx, result in result_generator:
+                if isinstance(result, FallbackOutput):
+                    op, temperature, completion = result
+                else:
+                    op, temperature = result, initial_temperature
+                    completion = (
+                        select_whisper_candidate(op, self.tokenizer.eos_token_id)
+                        if best_of is not None
+                        else op.outputs[0]
+                    )
                 if request.response_format == "verbose_json":
-                    assert op.outputs[0].logprobs
+                    no_speech_prob = None
+                    if whisper_metadata:
+                        scores = op.prompt_token_id_logprobs
+                        if scores is None:
+                            return self.create_error_response(
+                                "Whisper did not return the requested no-speech score"
+                            )
+                        no_speech_prob = math.exp(float(scores[0, 0]))
+                        if no_speech_threshold is not None:
+                            assert metadata_audio is not None
+                            # Digital silence is conclusive even for a low model score.
+                            if no_speech_prob > no_speech_threshold or not np.any(
+                                metadata_audio[idx]
+                            ):
+                                continue
+                    if not completion.token_ids:
+                        continue
+                    assert completion.logprobs
                     segments: list[SpeechToTextSegment] = self._get_verbose_segments(
-                        tokens=tuple(op.outputs[0].token_ids),
+                        tokens=tuple(completion.token_ids),
                         segment_class=segment_class,
-                        request=request,
-                        start_time=start_time,
-                        log_probs=op.outputs[0].logprobs,
+                        temperature=temperature,
+                        # Streams can finish out of order. Use their chunk index.
+                        timing=chunk_timings[idx],
+                        # Parse a generated opening marker for opted-in requests.
+                        whisper_timestamps=whisper_timestamps,
+                        log_probs=completion.logprobs,
                     )
 
+                    if no_speech_prob is not None:
+                        for segment in segments:
+                            segment.no_speech_prob = no_speech_prob
                     chunk_segment_parts[idx].extend(segments)
                     chunk_text_parts[idx].extend([seg.text for seg in segments])
                 elif request.response_format == "diarized_json":
-                    chunk_text_parts[idx].append(op.outputs[0].text)
+                    chunk_text_parts[idx].append(completion.text)
                 else:
-                    raw_text = op.outputs[0].text
                     chunk_text_parts[idx].append(
-                        self.model_cls.post_process_output(raw_text, self.model_config)
+                        self.model_cls.post_process_output(
+                            completion.text, self.model_config
+                        )
                     )
+            words = None
+            if align_words:
+                assert request.language is not None and metadata_audio is not None
+                (
+                    chunk_segment_parts,
+                    words,
+                ) = await asyncio.get_running_loop().run_in_executor(
+                    self._whisper_alignment_executor,
+                    self._align_whisper_words,
+                    metadata_audio,
+                    chunk_segment_parts,
+                    chunk_timings,
+                    request.language,
+                    hallucination_silence_threshold,
+                )
+                if hallucination_silence_threshold is not None:
+                    chunk_text_parts = [
+                        [segment.text for segment in parts]
+                        for parts in chunk_segment_parts
+                    ]
             total_segments = [
                 segment
                 for segment_parts in chunk_segment_parts
@@ -701,6 +1163,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                             language=request.language,
                             duration=duration_s,
                             segments=total_segments,
+                            words=words,
                         ),
                     )
             else:

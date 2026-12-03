@@ -5,6 +5,10 @@ from dataclasses import replace
 import torch
 
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
+from vllm.utils.cache import LRUCache
+
+# Bound the retained encoder outputs independently of the decoder KV cache.
+_BEAM_ENCODER_CACHE_BYTES = 32 * 1024 * 1024
 
 
 class EncoderCache:
@@ -13,6 +17,11 @@ class EncoderCache:
         self.mm_features: dict[str, list[MultiModalFeatureSpec]] = {}
         # MM hash -> encoder outputs
         self.encoder_outputs: dict[str, torch.Tensor] = {}
+        # (beam-search chunk, MM hash) -> encoder output
+        self.beam_encoder_outputs = LRUCache[tuple[str, str], torch.Tensor](
+            _BEAM_ENCODER_CACHE_BYTES,
+            getsizeof=lambda output: output.untyped_storage().nbytes(),
+        )
 
     def __len__(self) -> int:
         return len(self.encoder_outputs)
@@ -42,12 +51,13 @@ class EncoderCache:
         pass
 
     def reset_encoder_cache(self) -> None:
-        """Clear the GPU-side encoder cache storing vision embeddings.
+        """Clear the GPU-side encoder caches.
 
         This should be called when model weights are updated to ensure
         stale embeddings computed with old weights are not reused.
         """
         self.encoder_outputs.clear()
+        self.beam_encoder_outputs.clear()
 
     def free_encoder_cache(self, mm_hash: str) -> None:
         self.encoder_outputs.pop(mm_hash, None)
