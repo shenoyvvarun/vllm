@@ -33,7 +33,7 @@ from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.model_executor.models import SupportsTranscription
 from vllm.multimodal.audio import AudioResampler, get_audio_duration, split_audio
 from vllm.multimodal.media.audio import load_audio
-from vllm.outputs import RequestOutput
+from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.renderers.inputs import DictPrompt, EncoderDecoderDictPrompt
 from vllm.renderers.inputs.preprocess import parse_enc_dec_prompt, parse_model_prompt
 from vllm.sampling_params import BeamSearchParams, SamplingParams
@@ -41,6 +41,7 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.async_utils import make_async_with_semaphore, merge_async_iterators
 
 from ..transcription.protocol import (
+    TranscriptionRequest,
     TranscriptionResponse,
     TranscriptionResponseDiarized,
     TranscriptionResponseStreamChoice,
@@ -88,6 +89,18 @@ def asr_inter_chunk_separator(
     separator; others use a single ASCII space.
     """
     return "" if language and language.lower() in no_space_languages else " "
+
+
+def _best_transcription_candidate(
+    candidates: list[CompletionOutput], eos_token_id: int | None
+) -> CompletionOutput:
+    def score(candidate: CompletionOutput) -> float:
+        assert candidate.cumulative_logprob is not None
+        tokens = candidate.token_ids
+        length = len(tokens) - bool(tokens and tokens[-1] == eos_token_id)
+        return candidate.cumulative_logprob / length if length else -math.inf
+
+    return max(candidates, key=score)
 
 
 class SpeechToTextBaseServing(GenerateBaseServing):
@@ -484,6 +497,19 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             return self.create_error_response(
                 "verbose_json format doesn't support streaming case"
             )
+
+        best_of = (
+            (request.best_of or 1) if isinstance(request, TranscriptionRequest) else 1
+        )
+        if best_of > 1 and not self.model_cls.supports_transcription_best_of:
+            return self.create_error_response(
+                "This model does not support best_of for transcription.",
+                param="best_of",
+            )
+        if best_of > 1 and self.model_config.logprobs_mode.endswith("logits"):
+            return self.create_error_response(
+                "best_of requires a log-probability output mode.", param="best_of"
+            )
         request_id = f"{self.task_type}-{self._base_request_id(raw_request)}"
 
         request_metadata = RequestResponseMetadata(request_id=request_id)
@@ -504,6 +530,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             request_id=request_id,
             data_parallel_rank=data_parallel_rank,
         )
+        if best_of > 1 and best_of * len(engine_inputs) > envs.VLLM_MAX_N_SEQUENCES:
+            return self.create_error_response(
+                "best_of times the number of audio chunks exceeds "
+                "VLLM_MAX_N_SEQUENCES.",
+                param="best_of",
+            )
 
         # Schedule the request and get the result generator.
         max_model_len = self.model_config.max_model_len
@@ -627,24 +659,32 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             result_generator = merge_async_iterators(*list_result_generator)
             async for idx, op in result_generator:
                 start_time = chunk_start_offsets[idx]
+                completion = (
+                    _best_transcription_candidate(
+                        op.outputs, self.tokenizer.eos_token_id
+                    )
+                    if best_of > 1
+                    else op.outputs[0]
+                )
                 if request.response_format == "verbose_json":
-                    assert op.outputs[0].logprobs
+                    assert completion.logprobs
                     segments: list[SpeechToTextSegment] = self._get_verbose_segments(
-                        tokens=tuple(op.outputs[0].token_ids),
+                        tokens=tuple(completion.token_ids),
                         segment_class=segment_class,
                         request=request,
                         start_time=start_time,
-                        log_probs=op.outputs[0].logprobs,
+                        log_probs=completion.logprobs,
                     )
 
                     chunk_segment_parts[idx].extend(segments)
                     chunk_text_parts[idx].extend([seg.text for seg in segments])
                 elif request.response_format == "diarized_json":
-                    chunk_text_parts[idx].append(op.outputs[0].text)
+                    chunk_text_parts[idx].append(completion.text)
                 else:
-                    raw_text = op.outputs[0].text
                     chunk_text_parts[idx].append(
-                        self.model_cls.post_process_output(raw_text, self.model_config)
+                        self.model_cls.post_process_output(
+                            completion.text, self.model_config
+                        )
                     )
             total_segments = [
                 segment

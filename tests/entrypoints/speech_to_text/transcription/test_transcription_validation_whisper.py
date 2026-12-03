@@ -310,6 +310,18 @@ async def test_audio_with_timestamp(mary_had_lamb, whisper_client):
 
 
 @pytest.mark.asyncio
+async def test_best_of_requires_sampling(mary_had_lamb, whisper_client):
+    with pytest.raises(openai.BadRequestError, match="best_of"):
+        await whisper_client.audio.transcriptions.create(
+            model=MODEL_NAME,
+            file=mary_had_lamb,
+            language="en",
+            temperature=0.0,
+            extra_body={"best_of": 2},
+        )
+
+
+@pytest.mark.asyncio
 async def test_audio_with_max_tokens(whisper_client, mary_had_lamb):
     transcription = await whisper_client.audio.transcriptions.create(
         model=MODEL_NAME,

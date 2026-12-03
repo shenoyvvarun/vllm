@@ -12,6 +12,7 @@ from pydantic import (
     model_validator,
 )
 
+import vllm.envs as envs
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
@@ -132,6 +133,9 @@ class TranscriptionRequest(OpenAIBaseModel):
 
     n: int = 1
     """The number of beams to be used in beam search."""
+
+    best_of: int | None = Field(default=None, ge=1, le=envs.VLLM_MAX_N_SEQUENCES)
+    """Sample this many candidates per Whisper chunk and return the best one."""
 
     length_penalty: float = 1.0
     """Length penalty to be used for beam search."""
@@ -265,7 +269,9 @@ class TranscriptionRequest(OpenAIBaseModel):
             )
 
         return SamplingParams.from_optional(
+            n=self.best_of or 1,
             temperature=temperature,
+            logprobs=0 if self.best_of and self.best_of > 1 else None,
             watermarking=self.watermarking,
             max_tokens=max_tokens,
             seed=self.seed,
@@ -318,6 +324,25 @@ class TranscriptionRequest(OpenAIBaseModel):
                 ) from e
 
         return data
+
+    @model_validator(mode="after")
+    def validate_best_of(self) -> "TranscriptionRequest":
+        if self.best_of is None or self.best_of == 1:
+            return self
+        if self.temperature <= 0 or self.stream or self.use_beam_search:
+            raise VLLMValidationError(
+                "best_of > 1 requires a positive temperature and non-streaming "
+                "transcription without beam search.",
+                parameter="best_of",
+                value=self.best_of,
+            )
+        if self.seed is not None and self.seed > _LONG_INFO.max - (self.best_of - 1):
+            raise VLLMValidationError(
+                "seed plus best_of - 1 must fit in a signed 64-bit integer.",
+                parameter="seed",
+                value=self.seed,
+            )
+        return self
 
 
 # Transcription response objects

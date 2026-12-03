@@ -1396,6 +1396,9 @@ class SupportsTranscription(Protocol):
     supports_diarized_transcription: ClassVar[bool] = False
     """Enables the `diarized_json` response format for the model."""
 
+    supports_transcription_best_of: ClassVar[bool] = False
+    """Allows multiple samples per chunk in buffered transcription requests."""
+
     supports_explicit_language_detection: ClassVar[bool] = False
     """
     Transcription models that require an explicit language detection step

@@ -111,6 +111,13 @@ For `verbose_json` response format:
     ```
 Currently “verbose_json” response format doesn’t support no_speech_prob.
 
+For buffered Whisper transcription with a positive temperature, set `best_of`
+to sample several candidates per audio chunk. vLLM returns the candidate with
+the highest cumulative log probability divided by the number of generated
+tokens, excluding the end-of-transcript token from the count. The score uses
+the server's configured log-probability mode. The total number of candidates
+across chunks is limited by `VLLM_MAX_N_SEQUENCES`.
+
 For models with hotword support, `hotwords` takes a comma-separated list of terms
 (names, jargon) to bias recognition toward. Currently, this is supported by
 `FunAudioLLM/Fun-ASR-Nano-2512-vllm`, `OpenMOSS-Team/MOSS-Transcribe-Diarize`, `microsoft/VibeVoice-ASR-HF` and `hf-audio/MOSS-Transcribe-Diarize-HF` (with `--model-impl transformers`).
