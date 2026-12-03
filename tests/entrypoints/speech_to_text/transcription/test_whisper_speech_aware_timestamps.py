@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from vllm.entrypoints.speech_to_text.base.whisper_chunks import ChunkTiming
-from vllm.entrypoints.speech_to_text.base.whisper_timestamps import (
+from vllm.model_executor.models.whisper_timestamp_logits_processor import (
     apply_whisper_timestamp_rules,
 )
 

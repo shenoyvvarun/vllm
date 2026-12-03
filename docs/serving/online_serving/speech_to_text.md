@@ -41,7 +41,7 @@ In the environment where vLLM and its audio dependencies are installed, run:
 uv pip install silero-vad==6.2.0 onnxruntime==1.23.2
 vllm serve openai/whisper-large-v3-turbo \
   --logits-processors \
-  vllm.entrypoints.speech_to_text.base.whisper_timestamps:WhisperTimestampLogitsProcessor
+  vllm.model_executor.models.whisper_timestamp_logits_processor:WhisperTimestampLogitsProcessor
 ```
 
 Send a transcription with `response_format=verbose_json` and greedy decoding

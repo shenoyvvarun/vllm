@@ -31,6 +31,14 @@ from vllm.inputs import EncoderDecoderInput, EngineInput
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.model_executor.models import SupportsTranscription
+from vllm.model_executor.models.whisper_timestamp_logits_processor import (
+    # The serving code writes settings under the key the sampler reads.
+    WHISPER_TIMESTAMP_RULES_KEY,
+    # The parser and sampler agree on the model's timestamp range.
+    WHISPER_TIMESTAMP_STEPS,
+    # The configured class also acts as the operator's opt-in.
+    WhisperTimestampLogitsProcessor,
+)
 from vllm.multimodal.audio import AudioResampler, get_audio_duration, split_audio
 from vllm.multimodal.media.audio import load_audio
 from vllm.outputs import RequestOutput
@@ -58,14 +66,6 @@ from ..translation.protocol import (
 
 # Keep speech detection and the timing metadata in a Whisper-specific helper.
 from .whisper_chunks import ChunkTiming, split_whisper_speech
-from .whisper_timestamps import (
-    # The serving code writes settings under the key the sampler reads.
-    WHISPER_TIMESTAMP_RULES_KEY,
-    # The parser and sampler agree on the model's timestamp range.
-    WHISPER_TIMESTAMP_STEPS,
-    # The configured class also acts as the operator's opt-in.
-    WhisperTimestampLogitsProcessor,
-)
 
 SpeechToTextResponse: TypeAlias = (
     TranscriptionResponse | TranslationResponse | TranscriptionResponseDiarized

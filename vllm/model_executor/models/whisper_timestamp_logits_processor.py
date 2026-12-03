@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Opt-in Whisper timestamp decoding for Model Runner V2."""
 
-# Defer evaluating annotations so the server can import this module without Torch.
+# Defer evaluating annotations so type hints do not load worker dependencies.
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
