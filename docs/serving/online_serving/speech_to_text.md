@@ -163,6 +163,13 @@ server keeps the first passing result for each chunk or the last attempt
 if the ladder runs out. In `verbose_json`, each segment reports its selected
 attempt's temperature. Streaming and beam search use a single scalar.
 
+For non-streaming Whisper sampling, send `-F best_of=10 -F temperature=0.7`
+to sample ten candidates per chunk and return the one with the highest
+length-normalized log probability. The limit is `VLLM_MAX_N_SEQUENCES`.
+For a temperature ladder, each positive-temperature attempt uses `best_of`
+and the greedy attempt decodes once. The fallback checks use the winning
+candidate from each attempt.
+
 To block repeated token trigrams, send `-F no_repeat_ngram_size=3`.
 Positive values require standard sampling on Model Runner V2 with
 `vllm.model_executor.models.ming_v3_asr_logits_processor:NoRepeatNGramLogitsProcessor`

@@ -75,6 +75,7 @@ from .fallback import (
     TEMPERATURES,
     FallbackOutput,
     generate_with_temperature_fallback,
+    select_whisper_candidate,
 )
 
 # Keep speech detection and the timing metadata in a Whisper-specific helper.
@@ -702,7 +703,20 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         temperatures: Sequence[float] = ()
         compression_threshold = COMPRESSION_RATIO_THRESHOLD
         logprob_threshold = LOGPROB_THRESHOLD
+        best_of = None
         if isinstance(request, TranscriptionRequest):
+            best_of = request.best_of
+            if best_of is not None and (
+                not self._is_whisper
+                or request.stream
+                or request.use_beam_search
+                or request.response_format == "diarized_json"
+            ):
+                return self.create_error_response(
+                    "best_of requires non-streaming Whisper transcription "
+                    "without beam search.",
+                    param="best_of",
+                )
             if (
                 request.vad_filter is not None or request.vad_parameters is not None
             ) and not self._is_whisper:
@@ -746,6 +760,17 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     "Whisper temperature fallback requires non-streaming "
                     "transcription without beam search and a zero temperature "
                     "or a temperature ladder."
+                )
+            if (
+                best_of is not None
+                and best_of > 1
+                and not any(
+                    t > 0 for t in temperatures or (request.initial_temperature,)
+                )
+            ):
+                return self.create_error_response(
+                    "best_of above 1 requires a positive sampling temperature.",
+                    param="best_of",
                 )
 
         request_id = f"{self.task_type}-{self._base_request_id(raw_request)}"
@@ -945,6 +970,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         self.model_config.get_vocab_size(),
                         compression_threshold,
                         logprob_threshold,
+                        eos_token_id=self.tokenizer.eos_token_id,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
                         data_parallel_rank=data_parallel_rank,
@@ -1011,9 +1037,14 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             result_generator = merge_async_iterators(*list_result_generator)
             async for idx, result in result_generator:
                 if isinstance(result, FallbackOutput):
-                    op, temperature = result
+                    op, temperature, completion = result
                 else:
                     op, temperature = result, initial_temperature
+                    completion = (
+                        select_whisper_candidate(op, self.tokenizer.eos_token_id)
+                        if best_of is not None
+                        else op.outputs[0]
+                    )
                 if request.response_format == "verbose_json":
                     no_speech_prob = None
                     if whisper_metadata:
@@ -1030,18 +1061,18 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                                 metadata_audio[idx]
                             ):
                                 continue
-                    if not op.outputs[0].token_ids:
+                    if not completion.token_ids:
                         continue
-                    assert op.outputs[0].logprobs
+                    assert completion.logprobs
                     segments: list[SpeechToTextSegment] = self._get_verbose_segments(
-                        tokens=tuple(op.outputs[0].token_ids),
+                        tokens=tuple(completion.token_ids),
                         segment_class=segment_class,
                         temperature=temperature,
                         # Streams can finish out of order. Use their chunk index.
                         timing=chunk_timings[idx],
                         # Parse a generated opening marker for opted-in requests.
                         whisper_timestamps=whisper_timestamps,
-                        log_probs=op.outputs[0].logprobs,
+                        log_probs=completion.logprobs,
                     )
 
                     if no_speech_prob is not None:
@@ -1050,11 +1081,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     chunk_segment_parts[idx].extend(segments)
                     chunk_text_parts[idx].extend([seg.text for seg in segments])
                 elif request.response_format == "diarized_json":
-                    chunk_text_parts[idx].append(op.outputs[0].text)
+                    chunk_text_parts[idx].append(completion.text)
                 else:
-                    raw_text = op.outputs[0].text
                     chunk_text_parts[idx].append(
-                        self.model_cls.post_process_output(raw_text, self.model_config)
+                        self.model_cls.post_process_output(
+                            completion.text, self.model_config
+                        )
                     )
             words = None
             if align_words:

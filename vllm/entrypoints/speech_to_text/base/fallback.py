@@ -11,7 +11,7 @@ from vllm.engine.protocol import EngineClient
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
-from vllm.outputs import RequestOutput
+from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
 
 TEMPERATURES = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
@@ -24,6 +24,26 @@ logger = init_logger(__name__)
 class FallbackOutput(NamedTuple):
     output: RequestOutput
     temperature: float
+    completion: CompletionOutput
+
+
+def select_whisper_candidate(
+    output: RequestOutput, eos_token_id: int | None
+) -> CompletionOutput:
+    """Return the candidate with the highest length-normalized log probability."""
+    if len(output.outputs) == 1:
+        return output.outputs[0]
+
+    def score(completion: CompletionOutput) -> float:
+        logprob = completion.cumulative_logprob
+        if logprob is None:
+            raise RuntimeError("Whisper best_of requires sample logprobs")
+        tokens = completion.token_ids
+        if tokens and tokens[-1] == eos_token_id:
+            tokens = tokens[:-1]
+        return logprob / len(tokens) if tokens else -float("inf")
+
+    return max(output.outputs, key=score)
 
 
 def compression_ratio(token_ids: Sequence[int], vocab_size: int) -> float:
@@ -41,6 +61,7 @@ async def generate_with_temperature_fallback(
     compression_threshold: float,
     logprob_threshold: float,
     *,
+    eos_token_id: int | None,
     lora_request: LoRARequest | None = None,
     trace_headers: Mapping[str, str] | None = None,
     data_parallel_rank: int | None = None,
@@ -63,7 +84,7 @@ async def generate_with_temperature_fallback(
             async for _ in generator:
                 pass
 
-        completion = output.outputs[0]
+        completion = select_whisper_candidate(output, eos_token_id)
         tokens = completion.token_ids
         ratio = compression_ratio(tokens, vocab_size)
         avg_logprob = None
@@ -94,5 +115,5 @@ async def generate_with_temperature_fallback(
             avg_logprob,
         )
         if not retry:
-            yield FallbackOutput(output, params.temperature)
+            yield FallbackOutput(output, params.temperature, completion)
             return

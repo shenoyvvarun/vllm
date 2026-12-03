@@ -166,6 +166,39 @@ async def test_invalid_whisper_hallucination_threshold(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        {"best_of": "banana"},
+        {"best_of": 0},
+        {"best_of": 1.5},
+        {"best_of": 10, "use_beam_search": True},
+        {"best_of": 10, "temperature": "[0]"},
+    ],
+)
+async def test_invalid_whisper_best_of(mary_had_lamb, whisper_client, extra_body):
+    with pytest.raises(openai.BadRequestError, match="best_of"):
+        await whisper_client.audio.transcriptions.create(
+            model=MODEL_NAME,
+            file=mary_had_lamb,
+            language="en",
+            extra_body={"temperature": 0.7, **extra_body},
+        )
+
+
+@pytest.mark.asyncio
+async def test_whisper_best_of_returns_one_transcript(mary_had_lamb, whisper_client):
+    result = await whisper_client.audio.transcriptions.create(
+        model=MODEL_NAME,
+        file=mary_had_lamb,
+        language="en",
+        temperature=0.7,
+        extra_body={"best_of": 10, "seed": 17},
+    )
+    assert result.text.lower().count("mary had a little lamb") == 1
+
+
+@pytest.mark.asyncio
 async def test_long_audio_request(mary_had_lamb, whisper_client):
     mary_had_lamb.seek(0)
     audio, sr = load_audio(mary_had_lamb)
