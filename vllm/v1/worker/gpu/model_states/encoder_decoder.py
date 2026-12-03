@@ -10,6 +10,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.core.single_type_kv_cache_manager import CrossAttentionManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
@@ -69,6 +70,58 @@ class EncoderDecoderModelState(ModelState):
         )
 
         self.encoder_outputs: list[torch.Tensor] = []
+        self._beam_encoder_scopes: dict[str, str] = {}
+
+    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+        params = new_req_data.sampling_params
+        if (
+            params is not None
+            and params._beam_encoder_cache_scope is not None
+            and new_req_data.lora_request is None
+        ):
+            self._beam_encoder_scopes[new_req_data.req_id] = (
+                params._beam_encoder_cache_scope
+            )
+
+    def remove_request(self, req_id: str) -> None:
+        self._beam_encoder_scopes.pop(req_id, None)
+
+    def _prepare_beam_encoder_outputs(
+        self, encoder_inputs: dict[str, list[int]]
+    ) -> list[torch.Tensor]:
+        cache = self.encoder_cache.beam_encoder_outputs
+        outputs: list[torch.Tensor | int] = []
+        misses = []
+        pending: dict[tuple[str, str], int] = {}
+        for req_id, input_ids in encoder_inputs.items():
+            scope = self._beam_encoder_scopes.get(req_id)
+            hashes, items = self.encoder_runner.prepare_mm_inputs({req_id: input_ids})
+            for identifier, item in zip(hashes, items, strict=True):
+                key = (
+                    (scope, identifier)
+                    if scope is not None and item[0] == "audio"
+                    else None
+                )
+                if key is not None:
+                    cached = cache.get(key)
+                    if cached is not None:
+                        outputs.append(cached)
+                        continue
+                    if key in pending:
+                        outputs.append(pending[key])
+                        continue
+                    pending[key] = len(misses)
+                outputs.append(len(misses))
+                misses.append(item)
+
+        encoded: list[torch.Tensor] = []
+        if misses:
+            with self.encoder_runner.timed_encoder_operation(encoder_inputs.keys()):
+                encoded = self.encoder_runner.execute_mm_encoder(misses)
+            for key, index in pending.items():
+                cache.put_if_fits(key, encoded[index])
+        # Keep one encoder output per input in decoder batch order, even on hits.
+        return [encoded[item] if isinstance(item, int) else item for item in outputs]
 
     def prepare_inputs_embeds(
         self,
@@ -82,6 +135,11 @@ class EncoderDecoderModelState(ModelState):
             req_encoder_inputs = scheduled_encoder_inputs.get(req_id, [])
             if req_encoder_inputs:
                 encoder_inputs[req_id] = req_encoder_inputs
+        if self._beam_encoder_scopes and (
+            self._beam_encoder_scopes.keys() & encoder_inputs.keys()
+        ):
+            self.encoder_outputs = self._prepare_beam_encoder_outputs(encoder_inputs)
+            return None
         _, mm_kwargs = self.encoder_runner.prepare_mm_inputs(encoder_inputs)
         if mm_kwargs:
             # Encoder-decoder models consume encoder outputs through the

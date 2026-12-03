@@ -71,6 +71,18 @@ class BeamSearchOnlineMixin(ABC):
             watermarking=False,
             detokenize=False,
         )
+        if (
+            prompt["type"] == "enc_dec"
+            and lora_request is None
+            and getattr(
+                self.engine_client.input_processor.model_config.hf_config,
+                "model_type",
+                None,
+            )
+            == "whisper"
+        ):
+            sampling_params._beam_encoder_cache_scope = random_uuid()
+
         params.configure_logprobs(
             sampling_params, self.engine_client.input_processor.vllm_config
         )

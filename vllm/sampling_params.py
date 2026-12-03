@@ -407,6 +407,8 @@ class SamplingParams(
     _all_stop_token_ids: set[int] = msgspec.field(default_factory=set)
     _watermarking_skipped: bool = False
     _stop_token_ids_set: frozenset[int] = msgspec.field(default_factory=frozenset)
+    # Server-generated identity shared by the branches of one audio chunk.
+    _beam_encoder_cache_scope: str | None = None
 
     # Fields used to construct logits processors
     structured_outputs: StructuredOutputsParams | None = None
