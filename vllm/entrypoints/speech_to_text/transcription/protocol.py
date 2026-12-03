@@ -91,6 +91,9 @@ class TranscriptionRequest(OpenAIBaseModel):
     should match the audio language.
     """
 
+    condition_on_previous_text: bool = False
+    """Keep audio chunks independent of previously transcribed text."""
+
     response_format: TranscriptionResponseFormat = Field(default="json")
     """
     The format of the output, in one of these options: `json`, `text`, `srt`,
@@ -335,6 +338,17 @@ class TranscriptionRequest(OpenAIBaseModel):
         if isinstance(self.temperature, list):
             return self.temperature[0]
         return self.temperature
+
+    @field_validator("condition_on_previous_text")
+    @classmethod
+    def validate_condition_on_previous_text(cls, value: bool) -> bool:
+        if value:
+            raise VLLMValidationError(
+                "condition_on_previous_text=true is unsupported. "
+                "Use false to transcribe chunks independently.",
+                parameter="condition_on_previous_text",
+            )
+        return value
 
     @model_validator(mode="after")
     def validate_best_of_seed(self) -> "TranscriptionRequest":

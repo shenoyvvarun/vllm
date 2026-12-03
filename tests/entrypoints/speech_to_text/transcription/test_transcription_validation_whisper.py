@@ -199,6 +199,47 @@ async def test_whisper_best_of_returns_one_transcript(mary_had_lamb, whisper_cli
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("value", [True, "banana", "", "null", "2"])
+async def test_invalid_whisper_condition_on_previous_text(
+    mary_had_lamb, whisper_client, value
+):
+    with pytest.raises(openai.BadRequestError, match="condition_on_previous_text"):
+        await whisper_client.audio.transcriptions.create(
+            model=MODEL_NAME,
+            file=mary_had_lamb,
+            language="en",
+            extra_body={"condition_on_previous_text": value},
+        )
+
+
+@pytest.mark.asyncio
+async def test_whisper_condition_on_previous_text_false_matches_default(
+    mary_had_lamb, whisper_client
+):
+    audio, sr = load_audio(mary_had_lamb)
+    buffer = io.BytesIO()
+    sf.write(buffer, np.tile(audio, 3), sr, format="WAV")
+    options = {
+        "model": MODEL_NAME,
+        "file": buffer.getvalue(),
+        "language": "en",
+        "response_format": "verbose_json",
+    }
+    default = await whisper_client.audio.transcriptions.create(
+        **options, extra_body={"temperature": "[0]"}
+    )
+    explicit = await whisper_client.audio.transcriptions.create(
+        **options,
+        extra_body={"temperature": "[0]", "condition_on_previous_text": False},
+    )
+    assert default.text == explicit.text
+    assert default.segments and explicit.segments
+    assert [(seg.start, seg.end, seg.tokens) for seg in default.segments] == [
+        (seg.start, seg.end, seg.tokens) for seg in explicit.segments
+    ]
+
+
+@pytest.mark.asyncio
 async def test_long_audio_request(mary_had_lamb, whisper_client):
     mary_had_lamb.seek(0)
     audio, sr = load_audio(mary_had_lamb)

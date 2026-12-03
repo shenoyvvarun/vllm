@@ -146,6 +146,9 @@ The Transcriptions API supports uploading audio files in various formats includi
 - `response_format`: Format of the response ("json", "text", "verbose_json", or
   "diarized_json") (optional)
 - `temperature`: Sampling temperature between 0 and 1 (optional)
+- `condition_on_previous_text`: Defaults to `false` and transcribes each chunk
+  independently of earlier output. Explicit `false` uses the same behavior.
+  The API rejects `true` and malformed values with HTTP 400.
 
 For the complete list of supported parameters including sampling parameters and vLLM extensions, see the [protocol definitions](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/speech_to_text/transcription/protocol.py).
 
