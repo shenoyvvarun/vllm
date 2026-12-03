@@ -101,6 +101,12 @@ class TranscriptionRequest(OpenAIBaseModel):
     timestamps incurs additional latency.
     """
 
+    word_timestamps: bool = False
+    """Request word timestamps in verbose JSON."""
+
+    no_speech_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    """Skip all-zero audio and Whisper chunks above this no-speech probability."""
+
     stream: bool | None = False
     """When set, it will enable output to be streamed in a similar fashion
     as the Chat Completion endpoint.
@@ -363,11 +369,7 @@ class TranscriptionSegment(OpenAIBaseModel):
     """End time of the segment in seconds."""
 
     no_speech_prob: float | None = None
-    """Probability of no speech in the segment.
-
-    If the value is higher than 1.0 and the `avg_logprob` is below -1, consider
-    this segment silent.
-    """
+    """Whisper's no-speech probability for the audio chunk containing this segment."""
 
     seek: int
     """Seek offset of the segment."""

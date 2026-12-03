@@ -20,6 +20,7 @@ class ChunkTiming(NamedTuple):
     audio_offset: float
     # First detected speech on that same timeline. Legacy chunks leave this empty.
     speech_onset: float | None = None
+    speech_end: float | None = None
 
     def segment_start(self, relative_start: float, absolute_end: float) -> float:
         # Convert Whisper's chunk-relative start into a recording timestamp.
@@ -74,9 +75,10 @@ def split_whisper_speech(
         # Share the other side with the next window so context does not overlap.
         if index + 1 < len(windows):
             end = min(end, (speech_end + windows[index + 1]["start"]) // 2)
-        # Keep the padded start and unpadded onset as two absolute times.
-        timing = ChunkTiming(start / sample_rate, onset / sample_rate)
-        # Send the padded samples to Whisper while carrying both time references.
+        timing = ChunkTiming(
+            start / sample_rate, onset / sample_rate, speech_end / sample_rate
+        )
+        # Send the padded samples while retaining the detected speech bounds.
         chunks.append((audio[start:end], timing))
     # An empty list lets the caller fall back to ordinary audio chunking.
     return chunks
