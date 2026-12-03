@@ -85,6 +85,12 @@ processor. Requests with LoRA or beam search use their existing decoding paths.
 - Use `timestamp_granularities[]=word` or `word_timestamps=true` to return word
   intervals. Alignment loads an eager copy of the same checkpoint on the GPU
   and uses cross-attention over the decoded text.
+- With word timestamps enabled, set `hallucination_silence_threshold=2.0` to
+  suppress suspected hallucinated segments inside a non-speech gap longer
+  than two seconds. The filter checks word alignment and Silero speech bounds
+  after decoding. It removes the segment and its words from the response
+  and preserves the original timestamps of the remaining speech. The threshold
+  must be finite and non-negative. Omitting the threshold disables this filter.
 - Each returned segment carries the raw `no_speech_prob` for its audio chunk.
   Set `no_speech_threshold` between 0 and 1 to filter chunks above that score
   and all-zero audio. The score remains the model's unfiltered probability.

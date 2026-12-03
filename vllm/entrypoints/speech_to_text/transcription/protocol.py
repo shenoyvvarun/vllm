@@ -112,6 +112,11 @@ class TranscriptionRequest(OpenAIBaseModel):
     word_timestamps: bool = False
     """Request word timestamps in verbose JSON."""
 
+    hallucination_silence_threshold: float | None = Field(
+        default=None, ge=0.0, allow_inf_nan=False
+    )
+    """Silence duration in seconds around suspected Whisper hallucinations."""
+
     no_speech_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     """Skip all-zero audio and Whisper chunks above this no-speech probability."""
 

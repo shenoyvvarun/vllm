@@ -151,6 +151,21 @@ async def test_invalid_whisper_vad_options(mary_had_lamb, whisper_client, extra_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["banana", "-1", "nan", "inf", "2.0"])
+async def test_invalid_whisper_hallucination_threshold(
+    mary_had_lamb, whisper_client, value
+):
+    with pytest.raises(openai.BadRequestError, match="hallucination_silence_threshold"):
+        await whisper_client.audio.transcriptions.create(
+            model=MODEL_NAME,
+            file=mary_had_lamb,
+            language="en",
+            response_format="verbose_json",
+            extra_body={"hallucination_silence_threshold": value},
+        )
+
+
+@pytest.mark.asyncio
 async def test_long_audio_request(mary_had_lamb, whisper_client):
     mary_had_lamb.seek(0)
     audio, sr = load_audio(mary_had_lamb)

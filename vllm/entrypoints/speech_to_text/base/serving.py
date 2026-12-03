@@ -208,15 +208,46 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         segments: list[list[SpeechToTextSegment]],
         timings: list[ChunkTiming],
         language: str,
-    ) -> list[TranscriptionWord]:
+        silence_threshold: float | None,
+    ) -> tuple[list[list[SpeechToTextSegment]], list[TranscriptionWord]]:
+        from .whisper_word_alignment import find_hallucinations_in_silence
+
+        segment_parts: list[list[SpeechToTextSegment]] = []
         words: list[TranscriptionWord] = []
         for chunk, chunk_segments, timing in zip(audio, segments, timings, strict=True):
-            tokens = [token for segment in chunk_segments for token in segment.tokens]
-            if tokens and np.any(chunk):
-                words.extend(
-                    self._whisper_word_aligner.words(chunk, tokens, timing, language)
+            tokens = [segment.tokens for segment in chunk_segments]
+            alignments = (
+                self._whisper_word_aligner.words(
+                    chunk,
+                    tokens,
+                    timing,
+                    language,
+                    score_words=silence_threshold is not None,
                 )
-        return words
+                if any(tokens) and np.any(chunk)
+                else [[] for _ in chunk_segments]
+            )
+            rejected = (
+                find_hallucinations_in_silence(
+                    chunk,
+                    int(self.asr_config.sample_rate),
+                    timing,
+                    [(segment.start, segment.end) for segment in chunk_segments],
+                    alignments,
+                    silence_threshold,
+                )
+                if silence_threshold is not None
+                else [False] * len(chunk_segments)
+            )
+            kept_segments = []
+            for segment, aligned, reject in zip(
+                chunk_segments, alignments, rejected, strict=True
+            ):
+                if not reject:
+                    kept_segments.append(segment)
+                    words.extend(word.timestamp for word in aligned)
+            segment_parts.append(kept_segments)
+        return segment_parts, words
 
     @property
     def _is_whisper(self) -> bool:
@@ -733,11 +764,22 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         )
         align_words = False
         no_speech_threshold = None
+        hallucination_silence_threshold = None
         if isinstance(request, TranscriptionRequest):
             align_words = (
                 request.word_timestamps or "word" in request.timestamp_granularities
             )
             no_speech_threshold = request.no_speech_threshold
+            hallucination_silence_threshold = request.hallucination_silence_threshold
+            if hallucination_silence_threshold is not None and (
+                not align_words or not whisper_metadata
+            ):
+                return self.create_error_response(
+                    "hallucination_silence_threshold requires Whisper word timestamps "
+                    "with verbose_json, the timestamp processor, and "
+                    "VLLM_WHISPER_EXTENDED_METADATA=1 without beam search or LoRA.",
+                    param="hallucination_silence_threshold",
+                )
             if (
                 align_words or no_speech_threshold is not None
             ) and not whisper_metadata:
@@ -1014,6 +1056,26 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     chunk_text_parts[idx].append(
                         self.model_cls.post_process_output(raw_text, self.model_config)
                     )
+            words = None
+            if align_words:
+                assert request.language is not None and metadata_audio is not None
+                (
+                    chunk_segment_parts,
+                    words,
+                ) = await asyncio.get_running_loop().run_in_executor(
+                    self._whisper_alignment_executor,
+                    self._align_whisper_words,
+                    metadata_audio,
+                    chunk_segment_parts,
+                    chunk_timings,
+                    request.language,
+                    hallucination_silence_threshold,
+                )
+                if hallucination_silence_threshold is not None:
+                    chunk_text_parts = [
+                        [segment.text for segment in parts]
+                        for parts in chunk_segment_parts
+                    ]
             total_segments = [
                 segment
                 for segment_parts in chunk_segment_parts
@@ -1062,19 +1124,6 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         T, TranscriptionResponse(text=text, usage=usage)
                     )
                 else:
-                    words = None
-                    if align_words:
-                        assert (
-                            request.language is not None and metadata_audio is not None
-                        )
-                        words = await asyncio.get_running_loop().run_in_executor(
-                            self._whisper_alignment_executor,
-                            self._align_whisper_words,
-                            metadata_audio,
-                            chunk_segment_parts,
-                            chunk_timings,
-                            request.language,
-                        )
                     final_response = cast(
                         V,
                         TranscriptionResponseVerbose(
