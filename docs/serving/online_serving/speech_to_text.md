@@ -49,6 +49,10 @@ Send a transcription with `response_format=verbose_json` and greedy decoding
 For recordings longer than the default decode limit, set
 `VLLM_MAX_AUDIO_DECODE_DURATION_S` to an appropriate limit before starting the server.
 
+The same server option also uses speech-aware windows for long Whisper
+transcriptions with `response_format=json`, a non-empty `prompt`, and beam
+search disabled. The response uses the standard JSON transcript schema.
+
 ### Uploading Audio Files
 
 The Transcriptions API supports uploading audio files in various formats including FLAC, MP3, MP4, MPEG, MPGA, M4A, OGG, WAV, and WEBM.

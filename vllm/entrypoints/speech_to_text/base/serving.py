@@ -187,14 +187,23 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             self.model_config.hf_config, "model_type", None
         ) == "whisper" and (name in configured or processor in configured)
 
-    def _use_whisper_timestamps(self, request: SpeechToTextRequest) -> bool:
+    def _use_whisper_speech_windows(self, request: SpeechToTextRequest) -> bool:
         return (
-            # Only verbose JSON publishes segment boundaries.
-            request.response_format == "verbose_json"
-            # Beam search keeps its original token-generation path in the sample.
+            (
+                request.response_format == "verbose_json"
+                or (
+                    self.task_type == "transcribe"
+                    and request.response_format == "json"
+                    and bool(request.prompt.strip())
+                )
+            )
             and not request.use_beam_search
-            # Evaluate the model-level opt-in after the request checks pass.
             and self._whisper_timestamp_processor_enabled
+        )
+
+    def _use_whisper_timestamps(self, request: SpeechToTextRequest) -> bool:
+        return request.response_format == "verbose_json" and (
+            self._use_whisper_speech_windows(request)
         )
 
     def _decode_and_chunk_speech(
@@ -336,10 +345,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         )
 
         # Run cpu intensive preprocess step in a separate thread pool executor.
-        whisper_timestamps = self._use_whisper_timestamps(request)
-        # Pass the request's opt-in to the worker that decodes and splits the file.
+        speech_aware = self._use_whisper_speech_windows(request)
         chunks, duration, timings = await self._decode_and_chunk_speech_async(
-            audio_data, whisper_timestamps
+            audio_data, speech_aware
         )
         if timings is None:
             # Ordinary chunks cover the recording consecutively from time zero.
@@ -377,7 +385,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 parsed_prompt = parse_enc_dec_prompt(prompt)
                 # Let active requests generate their own first timestamp token.
                 parsed_prompt = self._preprocess_verbose_prompt(
-                    parsed_prompt, whisper_timestamps
+                    parsed_prompt, whisper_timestamps=speech_aware
                 )
             else:
                 parsed_prompt = parse_model_prompt(self.model_config, prompt)
