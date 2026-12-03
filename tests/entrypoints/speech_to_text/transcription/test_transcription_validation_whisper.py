@@ -133,6 +133,24 @@ async def test_bad_requests(mary_had_lamb, whisper_client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        {"vad_filter": "banana"},
+        {"vad_parameters": '{"threshold":'},
+        {"vad_parameters": '{"threshold":1.1}'},
+        {"vad_parameters": '{"min_silence_duraton_ms":500}'},
+        {"vad_filter": False, "vad_parameters": '{"speech_pad_ms":0}'},
+    ],
+)
+async def test_invalid_whisper_vad_options(mary_had_lamb, whisper_client, extra_body):
+    with pytest.raises(openai.BadRequestError):
+        await whisper_client.audio.transcriptions.create(
+            model=MODEL_NAME, file=mary_had_lamb, language="en", extra_body=extra_body
+        )
+
+
+@pytest.mark.asyncio
 async def test_long_audio_request(mary_had_lamb, whisper_client):
     mary_had_lamb.seek(0)
     audio, sr = load_audio(mary_had_lamb)

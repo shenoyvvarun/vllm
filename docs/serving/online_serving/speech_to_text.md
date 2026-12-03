@@ -56,6 +56,27 @@ The same server option also uses speech-aware windows for long Whisper
 transcriptions with `response_format=json`, a non-empty `prompt`, and beam
 search disabled. The response uses the standard JSON transcript schema.
 
+Whisper transcription requests can explicitly enable Silero with
+`-F vad_filter=true`, including for audio shorter than a Whisper window.
+Silero VAD requires audio chunking and standard sampling. Send
+`vad_parameters` as a JSON object in the multipart form. Supplying settings
+also enables Silero.
+
+```bash
+curl -fsS http://127.0.0.1:8000/v1/audio/transcriptions \
+  -F model=openai/whisper-large-v3-turbo -F file=@audio.wav \
+  -F response_format=verbose_json -F vad_filter=true \
+  -F 'vad_parameters={"threshold":0.2,"neg_threshold":0.05,"min_silence_duration_ms":1500,"speech_pad_ms":400}'
+```
+
+Supported settings are `threshold` (default `0.5`), `neg_threshold` (Silero's
+default when omitted), `min_speech_duration_ms` (default `250`),
+`min_silence_duration_ms` (default `1000`), and `speech_pad_ms` (default
+`400`). The server retains the original timeline and limits padding to the
+model's window size. If Silero finds no speech windows, the server uses
+ordinary chunking. Set `vad_filter=false` to use ordinary chunking explicitly.
+Omitting both fields preserves the server's automatic behavior described above.
+
 Set `VLLM_WHISPER_EXTENDED_METADATA=1` before starting the server to enable
 extended metadata for greedy Whisper `verbose_json` transcriptions. This
 experiment uses the local checkpoint, raw logprobs, and the timestamp

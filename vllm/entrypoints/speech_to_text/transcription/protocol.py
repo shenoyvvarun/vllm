@@ -25,6 +25,7 @@ from vllm.sampling_params import (
 from vllm.utils import random_uuid
 
 from ..base.protocol import _LONG_INFO, TranscriptionResponseFormat
+from ..base.whisper_chunks import WhisperVadParameters
 
 if TYPE_CHECKING:
     import numpy as np
@@ -113,6 +114,12 @@ class TranscriptionRequest(OpenAIBaseModel):
 
     no_speech_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     """Skip all-zero audio and Whisper chunks above this no-speech probability."""
+
+    vad_filter: bool | None = None
+    """Enable or disable Silero speech windows for Whisper transcription."""
+
+    vad_parameters: WhisperVadParameters | None = None
+    """Silero settings supplied as a JSON object in multipart form requests."""
 
     stream: bool | None = False
     """When set, it will enable output to be streamed in a similar fashion
@@ -333,6 +340,20 @@ class TranscriptionRequest(OpenAIBaseModel):
         ):
             raise ValueError("temperature ladder must be strictly increasing")
         return value
+
+    @field_validator("vad_parameters", mode="before")
+    @classmethod
+    def parse_vad_parameters(cls, value):
+        return json.loads(value) if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def validate_vad_filter(self) -> "TranscriptionRequest":
+        if self.vad_filter is False and self.vad_parameters is not None:
+            raise VLLMValidationError(
+                "vad_parameters require vad_filter to be enabled",
+                parameter="vad_parameters",
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod

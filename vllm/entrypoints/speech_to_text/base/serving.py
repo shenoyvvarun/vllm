@@ -78,7 +78,7 @@ from .fallback import (
 )
 
 # Keep speech detection and the timing metadata in a Whisper-specific helper.
-from .whisper_chunks import ChunkTiming, split_whisper_speech
+from .whisper_chunks import ChunkTiming, WhisperVadParameters, split_whisper_speech
 
 if TYPE_CHECKING:
     from .whisper_word_alignment import WhisperWordAligner
@@ -241,6 +241,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         return name in configured or processor in configured
 
     def _use_whisper_speech_windows(self, request: SpeechToTextRequest) -> bool:
+        if isinstance(request, TranscriptionRequest):
+            if request.vad_filter is not None:
+                return request.vad_filter
+            if request.vad_parameters is not None:
+                return True
+
         return (
             (
                 request.response_format == "verbose_json"
@@ -255,8 +261,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         )
 
     def _use_whisper_timestamps(self, request: SpeechToTextRequest) -> bool:
-        return request.response_format == "verbose_json" and (
-            self._use_whisper_speech_windows(request)
+        return (
+            request.response_format == "verbose_json"
+            and not request.use_beam_search
+            and self._whisper_timestamp_processor_enabled
         )
 
     def _decode_and_chunk_speech(
@@ -264,6 +272,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         audio_data: bytes,
         # Select detection-based windows only for the experimental Whisper path.
         speech_aware: bool = False,
+        vad_parameters: WhisperVadParameters | None = None,
     ) -> tuple[list[np.ndarray], float, list[ChunkTiming] | None]:
         # Decode audio bytes.  For container formats (MP4, M4A, WebM) that
         # soundfile cannot detect from a BytesIO stream, _load_audio_bytes
@@ -291,21 +300,19 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             raise ValueError("Invalid or unsupported audio file.") from exc
 
         duration = get_audio_duration(y=y, sr=sr)
+        max_clip_s = self.asr_config.max_audio_clip_s
         do_split_audio = self.asr_config.allow_audio_chunking and (
-            self.asr_config.max_audio_clip_s is not None
-            and duration > self.asr_config.max_audio_clip_s
+            max_clip_s is not None and duration > max_clip_s
         )
 
-        if not do_split_audio:
-            # An audio file that fits in one window starts at recording time zero.
-            return [y], duration, None
-
-        # The splitting guard guarantees that the model defines a clip limit.
-        max_clip_s = self.asr_config.max_audio_clip_s
-        assert max_clip_s is not None
-        if speech_aware:
+        # An explicit request applies Silero even within one model window.
+        if (
+            speech_aware
+            and max_clip_s is not None
+            and (do_split_audio or vad_parameters is not None)
+        ):
             # Produce bounded speech windows with offsets from the original audio.
-            speech_chunks = split_whisper_speech(y, int(sr), max_clip_s)
+            speech_chunks = split_whisper_speech(y, int(sr), max_clip_s, vad_parameters)
             if speech_chunks:
                 return (
                     # Send only the audio slices to the request renderer.
@@ -316,7 +323,12 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     [timing for _, timing in speech_chunks],
                 )
 
+        if not do_split_audio:
+            # An audio file that fits in one window starts at recording time zero.
+            return [y], duration, None
+
         # Use the existing energy-based splitter when no speech windows are used.
+        assert max_clip_s is not None
         assert self.asr_config.min_energy_split_window_size is not None
         chunks = split_audio(
             audio_data=y,
@@ -400,8 +412,13 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         # Run cpu intensive preprocess step in a separate thread pool executor.
         speech_aware = self._use_whisper_speech_windows(request)
+        vad_parameters = None
+        if isinstance(request, TranscriptionRequest) and (
+            request.vad_filter is True or request.vad_parameters is not None
+        ):
+            vad_parameters = request.vad_parameters or WhisperVadParameters()
         chunks, duration, timings = await self._decode_and_chunk_speech_async(
-            audio_data, speech_aware
+            audio_data, speech_aware, vad_parameters
         )
         if metadata_audio is not None:
             metadata_audio.extend(chunks)
@@ -427,6 +444,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             )
 
         parsed_prompts: list[DictPrompt] = []
+        whisper_timestamps = self._use_whisper_timestamps(request)
         for chunk in chunks:
             stt_params = request.build_stt_params(
                 audio=chunk,
@@ -441,7 +459,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 parsed_prompt = parse_enc_dec_prompt(prompt)
                 # Let active requests generate their own first timestamp token.
                 parsed_prompt = self._preprocess_verbose_prompt(
-                    parsed_prompt, whisper_timestamps=speech_aware
+                    parsed_prompt, whisper_timestamps=whisper_timestamps
                 )
             else:
                 parsed_prompt = parse_model_prompt(self.model_config, prompt)
@@ -654,6 +672,22 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         compression_threshold = COMPRESSION_RATIO_THRESHOLD
         logprob_threshold = LOGPROB_THRESHOLD
         if isinstance(request, TranscriptionRequest):
+            if (
+                request.vad_filter is not None or request.vad_parameters is not None
+            ) and not self._is_whisper:
+                return self.create_error_response(
+                    "Silero VAD controls require a Whisper transcription model",
+                    param="vad_filter",
+                )
+            if (request.vad_filter is True or request.vad_parameters is not None) and (
+                request.use_beam_search
+                or not self.asr_config.allow_audio_chunking
+                or self.asr_config.max_audio_clip_s is None
+            ):
+                return self.create_error_response(
+                    "Silero VAD requires audio chunking and standard sampling",
+                    param="vad_filter",
+                )
             requested_ladder = isinstance(request.temperature, list)
             custom_thresholds = (
                 request.compression_ratio_threshold is not None

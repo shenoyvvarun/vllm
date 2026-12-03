@@ -6,13 +6,39 @@ from threading import local
 from typing import NamedTuple
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vllm.exceptions import VLLMValidationError
 
 # Silero's streaming state belongs to one preprocessing thread.
 _vad = local()
-# Give Whisper 400 ms of surrounding context when the recording has room.
-_PADDING_S = 0.4
+
+
+class WhisperVadParameters(BaseModel):
+    """Silero controls for speech detection and decoder padding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    threshold: float = Field(default=0.5, ge=0, le=1)
+    """Score at which Silero starts a speech region."""
+
+    neg_threshold: float | None = Field(default=None, ge=0, le=1)
+    """Score below which Silero can end speech. Defaults to Silero's threshold."""
+
+    min_speech_duration_ms: int = Field(default=250, ge=0, lt=2**31)
+    """Minimum duration in milliseconds for a detected speech region."""
+
+    min_silence_duration_ms: int = Field(default=1000, ge=0, lt=2**31)
+    """Minimum gap in milliseconds before splitting two speech regions."""
+
+    speech_pad_ms: int = Field(default=400, ge=0, lt=2**31)
+    """Maximum context in milliseconds added to each side of a speech region."""
+
+    @model_validator(mode="after")
+    def validate_thresholds(self) -> "WhisperVadParameters":
+        if self.neg_threshold is not None and self.neg_threshold > self.threshold:
+            raise ValueError("neg_threshold must be less than or equal to threshold")
+        return self
 
 
 class ChunkTiming(NamedTuple):
@@ -33,8 +59,22 @@ class ChunkTiming(NamedTuple):
 
 
 def split_whisper_speech(
-    audio: np.ndarray, sample_rate: int, max_clip_s: float
+    audio: np.ndarray,
+    sample_rate: int,
+    max_clip_s: float,
+    vad_parameters: WhisperVadParameters | None = None,
 ) -> list[tuple[np.ndarray, ChunkTiming]]:
+    options = vad_parameters or WhisperVadParameters()
+    padding_s = options.speech_pad_ms / 1000
+    max_speech_s = max_clip_s - 2 * padding_s
+    # Silero subtracts one 32 ms detection frame from the configured maximum.
+    if max_speech_s <= options.min_speech_duration_ms / 1000 + 0.032:
+        raise VLLMValidationError(
+            "speech_pad_ms and min_speech_duration_ms must leave room for "
+            "a Silero detection frame within the Whisper audio window",
+            parameter="vad_parameters",
+        )
+
     # Keep Silero optional by importing it only for speech-aware requests.
     try:
         from silero_vad import get_speech_timestamps, load_silero_vad
@@ -52,15 +92,17 @@ def split_whisper_speech(
         audio,
         _vad.model,
         sampling_rate=sample_rate,
-        # Prefer a split after a full second of silence.
-        min_silence_duration_ms=1000,
+        threshold=options.threshold,
+        neg_threshold=options.neg_threshold,
+        min_speech_duration_ms=options.min_speech_duration_ms,
+        min_silence_duration_ms=options.min_silence_duration_ms,
         # Preserve the raw onset. Padding is applied separately below.
         speech_pad_ms=0,
         # Reserve room for both pads within the model's maximum clip duration.
-        max_speech_duration_s=max_clip_s - 2 * _PADDING_S,
+        max_speech_duration_s=max_speech_s,
     )
     # Convert seconds to a sample count so slicing stays on exact boundaries.
-    padding = round(_PADDING_S * sample_rate)
+    padding = round(padding_s * sample_rate)
     # Keep each audio slice paired with its original timeline metadata.
     chunks = []
     for index, window in enumerate(windows):
