@@ -6,7 +6,7 @@ import math
 import os
 import time
 import zlib
-from collections.abc import AsyncGenerator, Callable, Set
+from collections.abc import AsyncGenerator, Callable, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast
@@ -65,6 +65,13 @@ from ..translation.protocol import (
     TranslationResponseVerbose,
     TranslationSegment,
     TranslationStreamResponse,
+)
+from .fallback import (
+    COMPRESSION_RATIO_THRESHOLD,
+    LOGPROB_THRESHOLD,
+    TEMPERATURES,
+    FallbackOutput,
+    generate_with_temperature_fallback,
 )
 
 # Keep speech detection and the timing metadata in a Whisper-specific helper.
@@ -208,6 +215,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 )
         return words
 
+    @property
+    def _is_whisper(self) -> bool:
+        return getattr(self.model_config.hf_config, "model_type", None) == "whisper"
+
     # The model and its configured processors stay fixed for this server.
     @cached_property
     def _whisper_timestamp_processor_enabled(self) -> bool:
@@ -217,9 +228,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         # Treat an unset processor list as empty.
         configured = self.model_config.logits_processors or ()
         # Require the Whisper tokenizer and an explicit processor registration.
-        return getattr(
-            self.model_config.hf_config, "model_type", None
-        ) == "whisper" and (name in configured or processor in configured)
+        return self._is_whisper and (name in configured or processor in configured)
 
     def _use_whisper_speech_windows(self, request: SpeechToTextRequest) -> bool:
         return (
@@ -479,7 +488,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         self,
         tokens: tuple,
         log_probs: FlatLogprobs | list[dict[int, Logprob]],
-        request: SpeechToTextRequest,
+        temperature: float,
         segment_class: type[SpeechToTextSegment],
         # The audio offset and optional detected onset for this engine output.
         timing: ChunkTiming,
@@ -543,7 +552,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         start=timing.segment_start(BASE_OFFSET * start_timestamp, end),
                         # Preserve the end time inferred by Whisper.
                         end=end,
-                        temperature=request.temperature,
+                        temperature=temperature,
                         text=text,
                         # The compression ratio measures
                         # how compressible the generated text is.
@@ -618,6 +627,40 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             return self.create_error_response(
                 "verbose_json format doesn't support streaming case"
             )
+
+        temperatures: Sequence[float] = ()
+        compression_threshold = COMPRESSION_RATIO_THRESHOLD
+        logprob_threshold = LOGPROB_THRESHOLD
+        if isinstance(request, TranscriptionRequest):
+            requested_ladder = isinstance(request.temperature, list)
+            custom_thresholds = (
+                request.compression_ratio_threshold is not None
+                or request.log_prob_threshold is not None
+            )
+            eligible = (
+                self._is_whisper
+                and not request.stream
+                and not request.use_beam_search
+                and request.response_format != "diarized_json"
+                and (requested_ladder or request.temperature == 0)
+            )
+            if eligible:
+                temperatures = (
+                    request.temperature
+                    if isinstance(request.temperature, list)
+                    else TEMPERATURES
+                )
+                if request.compression_ratio_threshold is not None:
+                    compression_threshold = request.compression_ratio_threshold
+                if request.log_prob_threshold is not None:
+                    logprob_threshold = request.log_prob_threshold
+            elif requested_ladder or custom_thresholds:
+                return self.create_error_response(
+                    "Whisper temperature fallback requires non-streaming "
+                    "transcription without beam search and a zero temperature "
+                    "or a temperature ladder."
+                )
+
         request_id = f"{self.task_type}-{self._base_request_id(raw_request)}"
 
         request_metadata = RequestResponseMetadata(request_id=request_id)
@@ -668,7 +711,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         # Schedule the request and get the result generator.
         max_model_len = self.model_config.max_model_len
-        list_result_generator: list[AsyncGenerator[RequestOutput, None]] | None = None
+        list_result_generator: list[
+            AsyncGenerator[RequestOutput | FallbackOutput, None]
+        ] = []
 
         input_len = (
             SpeechToTextBaseServing._get_decoder_prompt_len(engine_inputs)
@@ -741,11 +786,33 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             sampling_params.prompt_logprob_start = sot_index
             sampling_params.prompt_logprob_token_ids = scores
 
+        fallback_attempts: list[SamplingParams] = []
+        if temperatures:
+            assert isinstance(request, TranscriptionRequest)
+            assert isinstance(sampling_params, SamplingParams)
+            if sampling_params.logprobs is None:
+                # Zero returns the sampled token's logprob without top alternatives.
+                sampling_params.logprobs = 0
+            fallback_attempts.append(sampling_params)
+            for retry_temperature in temperatures[1:]:
+                # Greedy SamplingParams discard top-p, top-k and min-p.
+                attempt = request.to_sampling_params(
+                    max_tokens,
+                    self.default_sampling_params,
+                    temperature=retry_temperature,
+                )
+                attempt.logprobs = sampling_params.logprobs
+                attempt.extra_args = sampling_params.extra_args
+                attempt.prompt_logprob_start = sampling_params.prompt_logprob_start
+                attempt.prompt_logprob_token_ids = (
+                    sampling_params.prompt_logprob_token_ids
+                )
+                fallback_attempts.append(attempt)
+
         engine_request_ids = [
             request_id if len(engine_inputs) == 1 else f"{request_id}-{idx}"
             for idx in range(len(engine_inputs))
         ]
-        list_result_generator = []
         try:
             for request_id_item, engine_input in zip(engine_request_ids, engine_inputs):
                 self._log_inputs(
@@ -761,11 +828,25 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                     else await self._get_trace_headers(raw_request.headers)
                 )
 
+                generator: AsyncGenerator[RequestOutput | FallbackOutput, None]
                 if isinstance(sampling_params, BeamSearchParams):
                     generator = self.beam_search(
                         prompt=engine_input,
                         params=sampling_params,
                         request_id=request_id_item,
+                        lora_request=lora_request,
+                        trace_headers=trace_headers,
+                        data_parallel_rank=data_parallel_rank,
+                    )
+                elif fallback_attempts:
+                    generator = generate_with_temperature_fallback(
+                        self.engine_client,
+                        engine_input,
+                        fallback_attempts,
+                        request_id_item,
+                        self.model_config.get_vocab_size(),
+                        compression_threshold,
+                        logprob_threshold,
                         lora_request=lora_request,
                         trace_headers=trace_headers,
                         data_parallel_rank=data_parallel_rank,
@@ -808,7 +889,11 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             )
         # Non-streaming response.
         try:
-            assert list_result_generator is not None
+            initial_temperature = (
+                request.initial_temperature
+                if isinstance(request, TranscriptionRequest)
+                else request.temperature
+            )
             chunk_segment_parts: list[list[SpeechToTextSegment]] = [
                 [] for _ in list_result_generator
             ]
@@ -826,7 +911,11 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             # Each decoder stream needs a corresponding chunk time reference.
             assert len(chunk_timings) == len(list_result_generator)
             result_generator = merge_async_iterators(*list_result_generator)
-            async for idx, op in result_generator:
+            async for idx, result in result_generator:
+                if isinstance(result, FallbackOutput):
+                    op, temperature = result
+                else:
+                    op, temperature = result, initial_temperature
                 if request.response_format == "verbose_json":
                     no_speech_prob = None
                     if whisper_metadata:
@@ -843,11 +932,13 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                                 metadata_audio[idx]
                             ):
                                 continue
+                    if not op.outputs[0].token_ids:
+                        continue
                     assert op.outputs[0].logprobs
                     segments: list[SpeechToTextSegment] = self._get_verbose_segments(
                         tokens=tuple(op.outputs[0].token_ids),
                         segment_class=segment_class,
-                        request=request,
+                        temperature=temperature,
                         # Streams can finish out of order. Use their chunk index.
                         timing=chunk_timings[idx],
                         # Parse a generated opening marker for opted-in requests.

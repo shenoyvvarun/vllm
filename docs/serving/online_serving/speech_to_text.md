@@ -122,6 +122,20 @@ The Transcriptions API supports uploading audio files in various formats includi
 
 For the complete list of supported parameters including sampling parameters and vLLM extensions, see the [protocol definitions](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/speech_to_text/transcription/protocol.py).
 
+For non-streaming Whisper transcriptions, a scalar `temperature=0` starts
+with greedy decoding and retries a chunk at the next temperature in
+`[0, 0.2, 0.4, 0.6, 0.8, 1.0]` when the result is empty, too repetitive, or
+below the mean token log-probability threshold. A JSON array in the multipart
+`temperature` field, such as `-F 'temperature=[0,0.2,0.4]'`, sets the ladder
+for the request. The ladder accepts one to six strictly increasing values
+between 0 and 1.
+
+Use `compression_ratio_threshold` (default `1.35`) and
+`log_prob_threshold` (default `-1.0`) to adjust the retry checks. The
+server keeps the first passing result for each chunk or the last attempt
+if the ladder runs out. In `verbose_json`, each segment reports its selected
+attempt's temperature. Streaming and beam search use a single scalar.
+
 **Response Format:**
 
 For `verbose_json` response format:

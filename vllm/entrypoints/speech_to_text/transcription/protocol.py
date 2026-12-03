@@ -4,11 +4,12 @@
 import json
 import time
 from http import HTTPStatus
-from typing import TYPE_CHECKING, ClassVar, Literal, TypeAlias
+from typing import TYPE_CHECKING, Annotated, ClassVar, Literal, TypeAlias
 
 from fastapi import HTTPException, UploadFile
 from pydantic import (
     Field,
+    field_validator,
     model_validator,
 )
 
@@ -29,6 +30,12 @@ if TYPE_CHECKING:
     import numpy as np
 
     from vllm.config import ModelConfig, SpeechToTextConfig
+
+
+FallbackTemperatures = Annotated[
+    list[Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]],
+    Field(min_length=1, max_length=6),
+]
 
 
 class TranscriptionResponseStreamChoice(OpenAIBaseModel):
@@ -145,14 +152,16 @@ class TranscriptionRequest(OpenAIBaseModel):
     include_stop_str_in_output: bool = False
     """Whether to include the stop strings in output text."""
 
-    temperature: float = Field(default=0.0)
-    """The sampling temperature, between 0 and 1.
+    temperature: float | FallbackTemperatures = 0.0
+    """A sampling temperature or an increasing ladder for Whisper fallback."""
 
-    Higher values like 0.8 will make the output more random, while lower values
-    like 0.2 will make it more focused / deterministic. If set to 0, the model
-    will use [log probability](https://en.wikipedia.org/wiki/Log_probability)
-    to automatically increase the temperature until certain thresholds are hit.
-    """
+    compression_ratio_threshold: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False
+    )
+    """Retry Whisper output when its token compression ratio exceeds this value."""
+
+    log_prob_threshold: float | None = Field(default=None, le=0, allow_inf_nan=False)
+    """Retry Whisper output when its mean token log probability is below this value."""
 
     watermarking: bool | None = None
     """Whether to apply the engine's configured watermark to this request."""
@@ -226,7 +235,7 @@ class TranscriptionRequest(OpenAIBaseModel):
         n = self.n if self.n is not None else 1
 
         # NOTE: Temp 0 is a different fallback than completions
-        if (temperature := self.temperature) is None:
+        if (temperature := self.initial_temperature) is None:
             temperature = default_sampling_params.get("temperature", 0)
 
         return BeamSearchParams(
@@ -239,7 +248,11 @@ class TranscriptionRequest(OpenAIBaseModel):
         )
 
     def to_sampling_params(
-        self, default_max_tokens: int, default_sampling_params: dict | None = None
+        self,
+        default_max_tokens: int,
+        default_sampling_params: dict | None = None,
+        *,
+        temperature: float | None = None,
     ) -> SamplingParams:
         max_tokens = default_max_tokens
 
@@ -247,7 +260,9 @@ class TranscriptionRequest(OpenAIBaseModel):
             default_sampling_params = {}
 
         # Default parameters
-        if (temperature := self.temperature) is None:
+        if temperature is None:
+            temperature = self.initial_temperature
+        if temperature is None:
             temperature = default_sampling_params.get(
                 "temperature", self._DEFAULT_SAMPLING_PARAMS["temperature"]
             )
@@ -287,6 +302,28 @@ class TranscriptionRequest(OpenAIBaseModel):
             extra_args=self.vllm_xargs,
             skip_clone=True,  # Created fresh per request, safe to skip clone
         )
+
+    @property
+    def initial_temperature(self) -> float:
+        if isinstance(self.temperature, list):
+            return self.temperature[0]
+        return self.temperature
+
+    @field_validator("temperature", mode="before")
+    @classmethod
+    def parse_temperature(cls, value):
+        if isinstance(value, str) and value.lstrip().startswith("["):
+            return json.loads(value)
+        return value
+
+    @field_validator("temperature")
+    @classmethod
+    def validate_temperature_ladder(cls, value):
+        if isinstance(value, list) and any(
+            left >= right for left, right in zip(value, value[1:])
+        ):
+            raise ValueError("temperature ladder must be strictly increasing")
+        return value
 
     @model_validator(mode="before")
     @classmethod
