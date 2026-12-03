@@ -136,6 +136,14 @@ server keeps the first passing result for each chunk or the last attempt
 if the ladder runs out. In `verbose_json`, each segment reports its selected
 attempt's temperature. Streaming and beam search use a single scalar.
 
+To block repeated token trigrams, send `-F no_repeat_ngram_size=3`.
+Positive values require standard sampling on Model Runner V2 with
+`vllm.model_executor.models.ming_v3_asr_logits_processor:NoRepeatNGramLogitsProcessor`
+registered via `--logits-processors`. The processor checks the decoder
+history for each audio chunk, including any decoder prompt. An explicit
+`no_repeat_ngram_size` overrides the same key in `vllm_xargs`, and zero
+disables blocking.
+
 **Response Format:**
 
 For `verbose_json` response format:

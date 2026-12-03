@@ -32,6 +32,9 @@ from vllm.inputs import EncoderDecoderInput, EngineInput
 from vllm.logger import init_logger
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.model_executor.models import SupportsTranscription
+from vllm.model_executor.models.ming_v3_asr_logits_processor import (
+    NoRepeatNGramLogitsProcessor,
+)
 from vllm.model_executor.models.whisper_timestamp_logits_processor import (
     # The serving code writes settings under the key the sampler reads.
     WHISPER_TIMESTAMP_RULES_KEY,
@@ -229,6 +232,13 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         configured = self.model_config.logits_processors or ()
         # Require the Whisper tokenizer and an explicit processor registration.
         return self._is_whisper and (name in configured or processor in configured)
+
+    @cached_property
+    def _no_repeat_ngram_processor_enabled(self) -> bool:
+        processor = NoRepeatNGramLogitsProcessor
+        name = f"{processor.__module__}:{processor.__name__}"
+        configured = self.model_config.logits_processors or ()
+        return name in configured or processor in configured
 
     def _use_whisper_speech_windows(self, request: SpeechToTextRequest) -> bool:
         return (
@@ -586,6 +596,18 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             return self.create_error_response(
                 "Streaming is not currently supported with beam search"
             )
+        if isinstance(request, TranscriptionRequest) and request.no_repeat_ngram_size:
+            if request.use_beam_search:
+                return self.create_error_response(
+                    "no_repeat_ngram_size requires standard sampling.",
+                    param="no_repeat_ngram_size",
+                )
+            if not self._no_repeat_ngram_processor_enabled:
+                return self.create_error_response(
+                    "no_repeat_ngram_size requires the server to register "
+                    "NoRepeatNGramLogitsProcessor.",
+                    param="no_repeat_ngram_size",
+                )
 
         error_check_ret = await self._check_model(request)
         if error_check_ret is not None:
