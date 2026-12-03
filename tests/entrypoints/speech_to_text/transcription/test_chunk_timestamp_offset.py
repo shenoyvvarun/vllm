@@ -34,6 +34,7 @@ async def test_chunk_offsets_are_cumulative_not_nominal():
 
     serving = SpeechToTextBaseServing.__new__(SpeechToTextBaseServing)
     serving._decode_and_chunk_speech_async = AsyncMock(
+        # The legacy splitter returns no explicit timings, so offsets are derived.
         return_value=(chunks, duration, None)
     )
     serving.asr_config = SpeechToTextConfig(
@@ -61,12 +62,14 @@ async def test_chunk_offsets_are_cumulative_not_nominal():
     request.build_stt_params.return_value = MagicMock()
 
     with patch(f"{_PATCH}.parse_model_prompt", return_value=MagicMock()):
+        # Keep only the chunk timing results. The model inputs are irrelevant here.
         _, _, timings = await serving._preprocess_speech_to_text(
             request=request,
             audio_data=b"\x00",
             request_id="test",
         )
 
+    # Check the absolute audio offsets stored in the new timing objects.
     offsets = [timing.audio_offset for timing in timings]
     assert offsets == pytest.approx(expected_offsets, abs=1e-6)
     assert offsets != pytest.approx(wrong_offsets, abs=1e-6)

@@ -55,10 +55,15 @@ from ..translation.protocol import (
     TranslationSegment,
     TranslationStreamResponse,
 )
+
+# Keep speech detection and the timing metadata in a Whisper-specific helper.
 from .whisper_chunks import ChunkTiming, split_whisper_speech
 from .whisper_timestamps import (
+    # The serving code writes settings under the key the sampler reads.
     WHISPER_TIMESTAMP_RULES_KEY,
+    # The parser and sampler agree on the model's timestamp range.
     WHISPER_TIMESTAMP_STEPS,
+    # The configured class also acts as the operator's opt-in.
     WhisperTimestampLogitsProcessor,
 )
 
@@ -169,25 +174,33 @@ class SpeechToTextBaseServing(GenerateBaseServing):
     def shutdown(self) -> None:
         self._preprocess_executor.shutdown(wait=False)
 
+    # The model and its configured processors stay fixed for this server.
     @cached_property
     def _whisper_timestamp_processor_enabled(self) -> bool:
+        # vLLM accepts either a processor class or its module-and-class string.
         processor = WhisperTimestampLogitsProcessor
         name = f"{processor.__module__}:{processor.__name__}"
+        # Treat an unset processor list as empty.
         configured = self.model_config.logits_processors or ()
+        # Require the Whisper tokenizer and an explicit processor registration.
         return getattr(
             self.model_config.hf_config, "model_type", None
         ) == "whisper" and (name in configured or processor in configured)
 
     def _use_whisper_timestamps(self, request: SpeechToTextRequest) -> bool:
         return (
+            # Only verbose JSON publishes segment boundaries.
             request.response_format == "verbose_json"
+            # Beam search keeps its original token-generation path in the sample.
             and not request.use_beam_search
+            # Evaluate the model-level opt-in after the request checks pass.
             and self._whisper_timestamp_processor_enabled
         )
 
     def _decode_and_chunk_speech(
         self,
         audio_data: bytes,
+        # Select detection-based windows only for the experimental Whisper path.
         speech_aware: bool = False,
     ) -> tuple[list[np.ndarray], float, list[ChunkTiming] | None]:
         # Decode audio bytes.  For container formats (MP4, M4A, WebM) that
@@ -222,19 +235,26 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         )
 
         if not do_split_audio:
+            # An audio file that fits in one window starts at recording time zero.
             return [y], duration, None
 
+        # The splitting guard guarantees that the model defines a clip limit.
         max_clip_s = self.asr_config.max_audio_clip_s
         assert max_clip_s is not None
         if speech_aware:
+            # Produce bounded speech windows with offsets from the original audio.
             speech_chunks = split_whisper_speech(y, int(sr), max_clip_s)
             if speech_chunks:
                 return (
+                    # Send only the audio slices to the request renderer.
                     [chunk for chunk, _ in speech_chunks],
+                    # Usage and response duration still describe the whole upload.
                     duration,
+                    # Keep the timings in the same order as the slices.
                     [timing for _, timing in speech_chunks],
                 )
 
+        # Use the existing energy-based splitter when no speech windows are used.
         assert self.asr_config.min_energy_split_window_size is not None
         chunks = split_audio(
             audio_data=y,
@@ -243,6 +263,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             overlap_duration_s=self.asr_config.overlap_chunk_second,
             min_energy_window_size=self.asr_config.min_energy_split_window_size,
         )
+        # None tells preprocessing to reconstruct offsets from chunk lengths.
         return chunks, duration, None
 
     async def _detect_language(
@@ -316,13 +337,17 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         # Run cpu intensive preprocess step in a separate thread pool executor.
         whisper_timestamps = self._use_whisper_timestamps(request)
+        # Pass the request's opt-in to the worker that decodes and splits the file.
         chunks, duration, timings = await self._decode_and_chunk_speech_async(
             audio_data, whisper_timestamps
         )
         if timings is None:
+            # Ordinary chunks cover the recording consecutively from time zero.
             timings = [ChunkTiming(0.0)]
+            # Each chunk except the last supplies the next chunk's start.
             for chunk in chunks[:-1]:
                 offset = timings[-1].audio_offset
+                # Advance by the actual samples in this chunk, converted to seconds.
                 timings.append(
                     ChunkTiming(offset + chunk.shape[-1] / self.asr_config.sample_rate)
                 )
@@ -350,6 +375,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
             parsed_prompt: DictPrompt
             if request.response_format == "verbose_json":
                 parsed_prompt = parse_enc_dec_prompt(prompt)
+                # Let active requests generate their own first timestamp token.
                 parsed_prompt = self._preprocess_verbose_prompt(
                     parsed_prompt, whisper_timestamps
                 )
@@ -360,8 +386,10 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         engine_inputs = await self.renderer.render_cmpl_async(parsed_prompts)
 
+        # Carry the timeline for each engine input into the response formatter.
         return engine_inputs, duration, timings
 
+    # The default preserves the existing verbose prompt for other requests.
     def _preprocess_verbose_prompt(
         self, prompt: EncoderDecoderDictPrompt, whisper_timestamps: bool = False
     ):
@@ -374,6 +402,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 value=type(dec_prompt).__name__,
             )
 
+        # Opted-in requests let the processor pick a start. The legacy path seeds it.
         dec_prompt["prompt"] = dec_prompt["prompt"].replace(
             "<|notimestamps|>", "" if whisper_timestamps else "<|0.00|>"
         )
@@ -407,7 +436,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         log_probs: FlatLogprobs | list[dict[int, Logprob]],
         request: SpeechToTextRequest,
         segment_class: type[SpeechToTextSegment],
+        # The audio offset and optional detected onset for this engine output.
         timing: ChunkTiming,
+        # Indicates whether the first timestamp was generated by the sampler.
         whisper_timestamps: bool = False,
     ) -> list[SpeechToTextSegment]:
         """Convert tokens to verbose segments.
@@ -422,16 +453,22 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         """
         BASE_OFFSET = 0.02
         init_token = self.tokenizer.encode("<|0.00|>", add_special_tokens=False)[0]
+        # Drop the terminal marker so the parser sees only segment content.
         if tokens and tokens[-1] == self.tokenizer.eos_token_id:
             tokens = tokens[:-1]
+        # There can be no segment if the decoder supplied no content.
         if not tokens:
             return []
 
+        # Use the first model token only if it lies in Whisper's timestamp range.
         generated_start = whisper_timestamps and (
             init_token <= tokens[0] <= init_token + WHISPER_TIMESTAMP_STEPS
         )
+        # Count any inserted token so later log probabilities stay aligned.
         prefix_length = 0 if generated_start else 1
+        # Adding a second opening marker would create an empty first segment.
         tokens_with_start = tokens if generated_start else (init_token,) + tokens
+        # A single timestamp alone cannot mark both boundaries.
         if len(tokens_with_start) < 2:
             return []
         segments: list[SpeechToTextSegment] = []
@@ -450,14 +487,18 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 end_timestamp = sliced_timestamp_tokens[-1] - init_token
                 text = self.tokenizer.decode(sliced_timestamp_tokens[1:-1])
                 text_bytes = text.encode("utf-8")
+                # Rebase Whisper's end token onto the original audio timeline.
                 end = timing.audio_offset + BASE_OFFSET * end_timestamp
 
                 casting_segment = cast(
                     SpeechToTextSegment,
                     segment_class(
                         id=len(segments),
+                        # Keep the chunk location separate from the speech boundary.
                         seek=int(timing.audio_offset),
+                        # Move a start in padding forward to the detected onset.
                         start=timing.segment_start(BASE_OFFSET * start_timestamp, end),
+                        # Preserve the end time inferred by Whisper.
                         end=end,
                         temperature=request.temperature,
                         text=text,
@@ -475,6 +516,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 last_timestamp_start = idx
                 avg_logprob = 0
             else:
+                # A synthetic prefix has no entry in the decoder's log probabilities.
                 avg_logprob += log_probs[idx - prefix_length][token].logprob
         return segments
 
@@ -546,6 +588,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
         (
             engine_inputs,
             duration_s,
+            # Match each engine input with its position on the original recording.
             chunk_timings,
         ) = await self._preprocess_speech_to_text(
             request=request,
@@ -589,19 +632,27 @@ class SpeechToTextBaseServing(GenerateBaseServing):
 
         if request.response_format == "verbose_json":
             sampling_params.logprobs = 1
+        # Add private sampler settings only for an eligible request.
         whisper_timestamps = self._use_whisper_timestamps(request)
         if whisper_timestamps:
+            # The opt-in check excludes beam search, which uses a different type.
             assert isinstance(sampling_params, SamplingParams)
+            # Derive the timestamp base ID from this model's tokenizer.
             timestamp_ids = self.tokenizer.encode("<|0.00|>", add_special_tokens=False)
+            # The rules require a single zero-time token and a known ending token.
             if len(timestamp_ids) != 1 or self.tokenizer.eos_token_id is None:
                 raise VLLMValidationError(
                     "Whisper timestamp and EOS tokens are required"
                 )
             sampling_params.extra_args = {
+                # Preserve settings supplied by the existing request path.
                 **(sampling_params.extra_args or {}),
                 WHISPER_TIMESTAMP_RULES_KEY: (
+                    # Ignore the prompt when searching for generated timestamps.
                     self._get_decoder_prompt_len(engine_inputs),
+                    # The first timestamp ID marks the start of the token range.
                     timestamp_ids[0],
+                    # The ending token remains available after a closed segment.
                     self.tokenizer.eos_token_id,
                 ),
             }
@@ -688,6 +739,7 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                 assert len(list_result_generator) == 1, (
                     "`max_audio_clip_s` is set to None, audio cannot be chunked"
                 )
+            # Each decoder stream needs a corresponding chunk time reference.
             assert len(chunk_timings) == len(list_result_generator)
             result_generator = merge_async_iterators(*list_result_generator)
             async for idx, op in result_generator:
@@ -697,7 +749,9 @@ class SpeechToTextBaseServing(GenerateBaseServing):
                         tokens=tuple(op.outputs[0].token_ids),
                         segment_class=segment_class,
                         request=request,
+                        # Streams can finish out of order. Use their chunk index.
                         timing=chunk_timings[idx],
+                        # Parse a generated opening marker for opted-in requests.
                         whisper_timestamps=whisper_timestamps,
                         log_probs=op.outputs[0].logprobs,
                     )
